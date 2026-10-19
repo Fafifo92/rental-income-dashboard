@@ -230,9 +230,22 @@ export default function ExpensesList({ expenses, loading = false, bankAccounts =
           }
 
           // ── Regular single expense row ──────────────────────────────────────
+          const singlePropName = row.property_id
+            ? (propertyMap.get(row.property_id) ?? row.property_id.slice(0, 8))
+            : null;
           return (
             <div className="flex items-center gap-2 flex-wrap">
               <span className="font-medium text-slate-800">{info.getValue()}</span>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                  singlePropName
+                    ? 'bg-violet-50 text-violet-700 border-violet-200'
+                    : 'bg-slate-50 text-slate-500 border-slate-200'
+                }`}
+                title={singlePropName ? 'Propiedad del gasto' : 'Gasto general (sin propiedad)'}
+              >
+                {singlePropName ?? 'General'}
+              </span>
               {kind && (
                 <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
                   kind === 'Recurrente'

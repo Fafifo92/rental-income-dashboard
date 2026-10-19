@@ -33,6 +33,7 @@ import BookingsKPICards, { buildBookingKPIs } from './bookings/BookingsKPICards'
 import BookingsFilterBar from './bookings/BookingsFilterBar';
 import BookingFormModal from './bookings/BookingFormModal';
 import BookingsStatusAccordion from './bookings/BookingsStatusAccordion';
+import { markPastBookingsCompleted } from '@/services/dataIssues';
 
 const BookingDetailModal = lazy(() => import('./BookingDetailModal'));
 
@@ -600,6 +601,12 @@ export default function BookingsClient() {
         columns={columns}
         loading={loading}
         onAddBooking={openNewBookingModal}
+        onCompleteUnverified={isDemo ? undefined : async (ids) => {
+          const res = await markPastBookingsCompleted(ids.filter(id => !id.startsWith('demo')));
+          if (res.error) { toast.error(res.error); return; }
+          toast.success(`${res.data} reserva(s) marcadas como completadas.`);
+          await reload();
+        }}
       />
       </div>
 
@@ -675,6 +682,8 @@ export default function BookingsClient() {
             groups={groups}
             tags={tags}
             tagAssigns={tagAssigns}
+            bankAccounts={bankAccounts}
+            defaultChannel={filters.channel}
             defaultPropertyIds={propertyIds}
             defaultDateFrom={filters.dateFrom}
             defaultDateTo={filters.dateTo}

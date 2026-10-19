@@ -1,13 +1,15 @@
 import { useState, useMemo } from 'react';
 import { motion } from 'framer-motion';
 import { formatCurrency } from '@/lib/utils';
-import { buildMergedBooking, type DuplicateEntry, type DuplicateAction, type DuplicateResolutions, type ParsedBooking } from '@/services/etl';
+import { buildMergedBooking, guestNamesLookAlike, type DuplicateEntry, type DuplicateAction, type DuplicateResolutions, type ParsedBooking } from '@/services/etl';
+import { isAirbnbStyleCode } from '@/services/bookings';
 import { formatDateDisplay } from '@/lib/dateUtils';
 
 interface Props {
   duplicates: DuplicateEntry[];
   allBookings: ParsedBooking[];
-  onResolve: (keptBookings: ParsedBooking[]) => void;
+  /** `links`: código del archivo → id de la reserva existente que lo adopta. */
+  onResolve: (keptBookings: ParsedBooking[], links: Record<string, string>) => void;
   onBack: () => void;
 }
 
@@ -36,7 +38,14 @@ function fmtValue(field: string, value: string | number | null | undefined): str
 
 function getSmartDefault(dup: DuplicateEntry): DuplicateAction {
   if (dup.type === 'within_file') return 'use_incoming';
-  if (dup.existing.has_payout) return 'keep_existing';
+  if (dup.type === 'similar_db') {
+    // Código manual (MANUAL-…, DIR-…, aleatorio) o mismo huésped → es la misma reserva.
+    return !isAirbnbStyleCode(dup.existing.confirmation_code) || guestNamesLookAlike(dup.existing.guest_name, dup.incoming.guest_name)
+      ? 'link_existing'
+      : 'import_new';
+  }
+  // Actualizar desde el archivo ya no borra pagos, notas, aseo ni depósitos:
+  // sólo toca los campos que vienen en el archivo.
   if (dup.differingFields.length === 0) return 'keep_existing';
   return 'use_incoming';
 }
@@ -55,13 +64,14 @@ function DuplicateCard({
   onMergeFieldsChange: (fields: string[]) => void;
 }) {
   const isDb = dup.type === 'with_db';
+  const isSimilar = dup.type === 'similar_db';
   const hasPayout = dup.existing.has_payout;
   const hasNotes = dup.existing.has_notes;
   const noDiff = dup.differingFields.length === 0;
   const [showWarning, setShowWarning] = useState(false);
 
   const handleUseIncoming = () => {
-    if (isDb && hasPayout && action !== 'use_incoming') {
+    if (isDb && hasPayout && !dup.incoming.airbnb && action !== 'use_incoming') {
       setShowWarning(true);
     } else {
       onChange('use_incoming');
@@ -80,7 +90,9 @@ function DuplicateCard({
       className={`border rounded-xl p-4 transition-colors ${
         action === 'keep_existing'
           ? 'border-slate-200 bg-slate-50/40'
-          : 'border-blue-200 bg-blue-50/30'
+          : action === 'link_existing'
+            ? 'border-emerald-200 bg-emerald-50/30'
+            : 'border-blue-200 bg-blue-50/30'
       }`}
     >
       {/* Header row */}
@@ -89,10 +101,18 @@ function DuplicateCard({
           <span className="text-xs font-mono font-semibold text-slate-700 bg-slate-100 px-2.5 py-1 rounded-full">
             {dup.confirmation_code}
           </span>
+          {isSimilar && (
+            <>
+              <span className="text-[10px] text-slate-400">≈</span>
+              <span className="text-xs font-mono font-semibold text-slate-500 bg-slate-100 px-2.5 py-1 rounded-full">
+                {dup.existing.confirmation_code}
+              </span>
+            </>
+          )}
           <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-            isDb ? 'bg-purple-100 text-purple-700' : 'bg-amber-100 text-amber-700'
+            isSimilar ? 'bg-emerald-100 text-emerald-700' : isDb ? 'bg-purple-100 text-purple-700' : 'bg-amber-100 text-amber-700'
           }`}>
-            {isDb ? '🗄️ vs base de datos' : '📁 mismo archivo'}
+            {isSimilar ? '🔗 posible duplicado · otro código' : isDb ? '🗄️ vs base de datos' : '📁 mismo archivo'}
           </span>
           {noDiff && (
             <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-green-100 text-green-700">
@@ -100,7 +120,7 @@ function DuplicateCard({
             </span>
           )}
         </div>
-        {isDb && (hasPayout || hasNotes) && (
+        {(isDb || isSimilar) && (hasPayout || hasNotes) && (
           <div className="flex gap-1.5 flex-wrap">
             {hasPayout && (
               <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-orange-100 text-orange-700">
@@ -121,7 +141,8 @@ function DuplicateCard({
         <div className="mb-3 p-3 bg-orange-50 border border-orange-200 rounded-lg">
           <p className="text-xs font-semibold text-orange-800 mb-1">⚠️ Advertencia: datos de pago</p>
           <p className="text-xs text-orange-700 mb-2">
-            La versión actual tiene un pago registrado. Al reemplazar con el archivo, <strong>se perderá esa información</strong>.
+            La versión actual tiene un pago registrado. Se conserva el pago, pero los campos del archivo
+            (fechas, ingreso, estado) <strong>reemplazarán</strong> los actuales.
           </p>
           <div className="flex gap-2">
             <button
@@ -151,12 +172,12 @@ function DuplicateCard({
               <th className={`text-left text-[10px] font-bold uppercase tracking-wide py-1 px-2 rounded-tl ${
                 action === 'use_incoming' ? 'bg-blue-100 text-blue-700' : 'text-slate-400'
               }`}>
-                {isDb ? 'Del archivo' : 'Última ocurrencia'}
+                {isDb || isSimilar ? 'Del archivo' : 'Última ocurrencia'}
               </th>
               <th className={`text-left text-[10px] font-bold uppercase tracking-wide py-1 px-2 rounded-tr ${
                 action === 'keep_existing' ? 'bg-slate-200 text-slate-700' : 'text-slate-400'
               }`}>
-                {isDb ? 'En base de datos' : 'Primera ocurrencia'}
+                {isDb || isSimilar ? 'En base de datos' : 'Primera ocurrencia'}
               </th>
             </tr>
           </thead>
@@ -184,7 +205,33 @@ function DuplicateCard({
         </table>
       </div>
 
+      {isSimilar && (
+        <p className="text-[11px] text-slate-500 mb-2">
+          Misma propiedad y mismas fechas, pero con otro código. Si es la misma reserva (por ejemplo, creada a mano),
+          vincúlala: la existente adopta el código de Airbnb y conserva su aseo, pagos, notas y depósito.
+        </p>
+      )}
+
       {/* Action buttons */}
+      {isSimilar ? (
+        <div className="flex gap-2 flex-wrap">
+          {([
+            ['link_existing', 'Vincular con la existente', 'bg-emerald-600 border-emerald-600'],
+            ['import_new', 'Crear como nueva', 'bg-blue-600 border-blue-600'],
+            ['keep_existing', 'Omitir del archivo', 'bg-slate-700 border-slate-700'],
+          ] as const).map(([a, label, on]) => (
+            <button
+              key={a}
+              onClick={() => onChange(a)}
+              className={`flex-1 min-w-[120px] py-2 text-xs font-semibold rounded-lg border transition-all ${
+                action === a ? `${on} text-white shadow-sm` : 'bg-white text-slate-600 border-slate-200 hover:border-slate-400'
+              }`}
+            >
+              {action === a ? '✓ ' : ''}{label}
+            </button>
+          ))}
+        </div>
+      ) : (
       <div className="flex gap-2">
         <button
           onClick={handleUseIncoming}
@@ -219,6 +266,7 @@ function DuplicateCard({
           </button>
         )}
       </div>
+      )}
 
       {/* Merge field selector */}
       {action === 'merge' && dup.differingFields.length > 0 && (
@@ -273,21 +321,28 @@ export default function DuplicateResolver({ duplicates, allBookings, onResolve, 
 
   const withinFileDupes = useMemo(() => duplicates.filter(d => d.type === 'within_file'), [duplicates]);
   const dbDupes = useMemo(() => duplicates.filter(d => d.type === 'with_db'), [duplicates]);
+  const similarDupes = useMemo(() => duplicates.filter(d => d.type === 'similar_db'), [duplicates]);
 
+  // Las acciones masivas aplican a duplicados de mismo código; los posibles
+  // duplicados con otro código se revisan uno a uno.
   const setAll = (action: DuplicateAction) => {
-    setResolutions(Object.fromEntries(duplicates.map(d => [d.confirmation_code, action])));
+    setResolutions(prev => ({
+      ...prev,
+      ...Object.fromEntries(duplicates.filter(d => d.type !== 'similar_db').map(d => [d.confirmation_code, action])),
+    }));
   };
 
   const setOne = (code: string, action: DuplicateAction) =>
     setResolutions(prev => ({ ...prev, [code]: action }));
 
-  const useIncomingCount = Object.values(resolutions).filter(v => v === 'use_incoming' || v === 'merge').length;
+  const useIncomingCount = Object.values(resolutions).filter(v => v !== 'keep_existing').length;
   const keepExistingCount = duplicates.length - useIncomingCount;
 
   const handleContinue = () => {
     const objectsToRemove = new Set<ParsedBooking>();
     const codesToSkip = new Set<string>();
     const mergedMap = new Map<string, ParsedBooking>();
+    const links: Record<string, string> = {};
 
     for (const dup of duplicates) {
       const action = resolutions[dup.confirmation_code] ?? getSmartDefault(dup);
@@ -299,6 +354,9 @@ export default function DuplicateResolver({ duplicates, allBookings, onResolve, 
             objectsToRemove.add(b);
           }
         }
+      } else if (dup.type === 'similar_db') {
+        if (action === 'keep_existing') codesToSkip.add(dup.confirmation_code);
+        else if (action === 'link_existing' && dup.existing.id) links[dup.confirmation_code] = dup.existing.id;
       } else {
         if (action === 'keep_existing') {
           codesToSkip.add(dup.confirmation_code);
@@ -312,7 +370,7 @@ export default function DuplicateResolver({ duplicates, allBookings, onResolve, 
     const kept = allBookings
       .filter(b => !objectsToRemove.has(b) && !codesToSkip.has(b.confirmation_code))
       .map(b => mergedMap.has(b.confirmation_code) ? mergedMap.get(b.confirmation_code)! : b);
-    onResolve(kept);
+    onResolve(kept, links);
   };
 
   return (
@@ -327,6 +385,8 @@ export default function DuplicateResolver({ duplicates, allBookings, onResolve, 
             {withinFileDupes.length > 0 && `${withinFileDupes.length} dentro del archivo`}
             {withinFileDupes.length > 0 && dbDupes.length > 0 && ' · '}
             {dbDupes.length > 0 && `${dbDupes.length} ya en base de datos`}
+            {(withinFileDupes.length > 0 || dbDupes.length > 0) && similarDupes.length > 0 && ' · '}
+            {similarDupes.length > 0 && `${similarDupes.length} posible(s) duplicado(s) con otro código`}
             {' · '}
             <span className="text-blue-600 font-medium">{useIncomingCount} se actualizarán</span>
             {' · '}
@@ -334,7 +394,7 @@ export default function DuplicateResolver({ duplicates, allBookings, onResolve, 
           </p>
         </div>
         {/* Bulk actions */}
-        {duplicates.length > 1 && (
+        {duplicates.length - similarDupes.length > 1 && (
           <div className="flex gap-2 flex-wrap">
             <button
               onClick={() => setAll('use_incoming')}
@@ -378,6 +438,25 @@ export default function DuplicateResolver({ duplicates, allBookings, onResolve, 
             <span>🗄️</span> Ya existen en base de datos ({dbDupes.length})
           </p>
           {dbDupes.map(dup => (
+            <DuplicateCard
+              key={dup.id}
+              dup={dup}
+              action={resolutions[dup.confirmation_code] ?? getSmartDefault(dup)}
+              onChange={a => setOne(dup.confirmation_code, a)}
+              mergeFields={mergeFields[dup.id] ?? dup.differingFields}
+              onMergeFieldsChange={fields => setMergeFields(prev => ({ ...prev, [dup.id]: fields }))}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* Similar (otro código) section */}
+      {similarDupes.length > 0 && (
+        <div className="space-y-3">
+          <p className="text-xs font-bold uppercase tracking-wider text-emerald-700 flex items-center gap-1.5">
+            <span>🔗</span> Posibles duplicados con otro código ({similarDupes.length})
+          </p>
+          {similarDupes.map(dup => (
             <DuplicateCard
               key={dup.id}
               dup={dup}

@@ -4,7 +4,8 @@ import { listAllRecurringExpensesForOwner } from './recurringExpenses';
 import { listAllBookingAdjustmentsForOwner } from './bookingAdjustments';
 import { addMoney, subMoney } from '@/lib/money';
 import type { Expense } from '@/types';
-import type { PropertyRecurringExpenseRow } from '@/types/database';
+import type { ExpenseSubcategory, PropertyRecurringExpenseRow } from '@/types/database';
+import { classifyExpense } from '@/lib/expenseClassify';
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -93,7 +94,7 @@ export interface PayoutBreakdown {
 
 // ─── Internal types ───────────────────────────────────────────────────────────
 
-interface BookingData {
+export interface BookingData {
   id?: string;
   start_date: string;
   end_date: string;
@@ -111,14 +112,14 @@ interface BookingData {
  * Ajuste de reserva reducido — solo los campos que necesita financial.ts.
  * Cargado vía `listAllBookingAdjustmentsForOwner` (RLS filtra por propietario).
  */
-interface AdjData {
+export interface AdjData {
   kind: string;
   amount: number;
   date: string;
   bank_account_id?: string | null;
 }
 
-interface DateRange {
+export interface DateRange {
   from: Date;
   to: Date;
 }
@@ -700,6 +701,136 @@ const buildPayoutBreakdown = (
   return { received: Math.round(received), expected: Math.round(expected), incompleteCount, monthlyBreakdown };
 };
 
+// ─── Ingresos vs egresos con filtros ──────────────────────────────────────────
+
+/** Grupo de egreso = subcategoría canónica (servicios públicos, aseo, …) u «otros». */
+export type ExpenseGroupKey = ExpenseSubcategory | 'other';
+
+export const expenseGroupOf = (e: Expense): ExpenseGroupKey =>
+  classifyExpense(e).subcategory ?? 'other';
+
+/** Fijo / recurrente: tipo fijo, rubro recurrente sintetizado o factura de proveedor compartida. */
+export const isRecurringExpense = (e: Expense): boolean =>
+  e.type === 'fixed' || e.id.startsWith('rec-') || !!e.shared_bill_id;
+
+/** Canal normalizado para filtrar ('' = sin canal). */
+export const channelKeyOf = (channel: string | null | undefined): string =>
+  String(channel ?? '').trim().toLowerCase();
+
+export interface IncomeExpenseFilters {
+  /** Fuentes de ingreso incluidas. */
+  includeBookings: boolean;
+  includeAdjustments: boolean;
+  /** null = todos los canales. */
+  channels: string[] | null;
+  /** null = todos los grupos de egreso. */
+  expenseGroups: ExpenseGroupKey[] | null;
+  expenseNature: 'all' | 'fixed' | 'variable';
+}
+
+export const DEFAULT_INCOME_EXPENSE_FILTERS: IncomeExpenseFilters = {
+  includeBookings: true,
+  includeAdjustments: true,
+  channels: null,
+  expenseGroups: null,
+  expenseNature: 'all',
+};
+
+/** Datos crudos para recalcular «Ingresos vs Egresos» en el cliente con filtros. */
+export interface PayoutAnalysisInput {
+  bookings: BookingData[];
+  expenses: Expense[];
+  adjustments: AdjData[];
+  /** Rango del período (KPIs). */
+  range: DateRange;
+  /** Rango del gráfico. */
+  chartRange: DateRange;
+  granularity: ChartGranularity;
+}
+
+export interface FilteredIncomeExpense {
+  chart: PayoutBreakdown;
+  period: PayoutBreakdown;
+  totalExpenses: number;
+  fixedExpenses: number;
+  variableExpenses: number;
+}
+
+const applyIncomeExpenseFilters = (input: PayoutAnalysisInput, f: IncomeExpenseFilters) => {
+  const bookings = f.includeBookings
+    ? input.bookings.filter(b => !f.channels || f.channels.includes(channelKeyOf(b.channel)))
+    : [];
+  const adjustments = f.includeAdjustments ? input.adjustments : [];
+  const expenses = input.expenses.filter(e => {
+    if (f.expenseGroups && !f.expenseGroups.includes(expenseGroupOf(e))) return false;
+    if (f.expenseNature === 'fixed' && !isRecurringExpense(e)) return false;
+    if (f.expenseNature === 'variable' && isRecurringExpense(e)) return false;
+    return true;
+  });
+  return { bookings, adjustments, expenses };
+};
+
+/** Misma lógica que el gráfico original (`buildPayoutBreakdown`), aplicando filtros. */
+export const buildFilteredIncomeExpense = (
+  input: PayoutAnalysisInput,
+  f: IncomeExpenseFilters,
+): FilteredIncomeExpense => {
+  const { bookings, adjustments, expenses } = applyIncomeExpenseFilters(input, f);
+  const chart = buildPayoutBreakdown(bookings, expenses, adjustments, input.chartRange, input.granularity);
+  const period = buildPayoutBreakdown(bookings, expenses, adjustments, input.range, input.granularity);
+  const inPeriod = (d: string) => { const t = new Date(d + 'T12:00:00'); return t >= input.range.from && t <= input.range.to; };
+  let fixed = 0;
+  let variable = 0;
+  for (const e of expenses) {
+    if (!e.date || !inPeriod(e.date)) continue;
+    if (isRecurringExpense(e)) fixed = addMoney(fixed, e.amount);
+    else variable = addMoney(variable, e.amount);
+  }
+  return {
+    chart,
+    period,
+    totalExpenses: Math.round(addMoney(fixed, variable)),
+    fixedExpenses: Math.round(fixed),
+    variableExpenses: Math.round(variable),
+  };
+};
+
+export interface BreakdownRow<K extends string = string> {
+  key: K;
+  total: number;
+  count: number;
+}
+
+/** Totales del período por grupo de egreso (para los chips y el desglose). */
+export const summarizeExpenseGroups = (input: PayoutAnalysisInput): BreakdownRow<ExpenseGroupKey>[] => {
+  const inPeriod = (d: string) => { const t = new Date(d + 'T12:00:00'); return t >= input.range.from && t <= input.range.to; };
+  const map = new Map<ExpenseGroupKey, BreakdownRow<ExpenseGroupKey>>();
+  for (const e of input.expenses) {
+    if (!e.date || !inPeriod(e.date)) continue;
+    const key = expenseGroupOf(e);
+    const row = map.get(key) ?? { key, total: 0, count: 0 };
+    row.total = addMoney(row.total, e.amount);
+    row.count++;
+    map.set(key, row);
+  }
+  return [...map.values()].sort((a, b) => b.total - a.total);
+};
+
+/** Ingresos del período por canal (reservas no canceladas, por check-in). */
+export const summarizeIncomeChannels = (input: PayoutAnalysisInput): BreakdownRow[] => {
+  const inPeriod = (d: string) => { const t = new Date(d + 'T12:00:00'); return t >= input.range.from && t <= input.range.to; };
+  const map = new Map<string, BreakdownRow>();
+  for (const b of input.bookings) {
+    if (b.status.toLowerCase().includes('cancel') || !b.start_date || !inPeriod(b.start_date)) continue;
+    const key = channelKeyOf(b.channel);
+    const row = map.get(key) ?? { key, total: 0, count: 0 };
+    row.total = addMoney(row.total, b.net_payout ?? b.revenue);
+    row.count++;
+    map.set(key, row);
+  }
+  return [...map.values()].sort((a, b) => b.total - a.total);
+};
+
 // ─── Main export ──────────────────────────────────────────────────────────────
 
 /**
@@ -760,7 +891,7 @@ export const computeFinancials = async (
   isAuthenticated = false,
   propertyIdOrIds?: string | string[],
   customDateRange?: { from: string; to: string },
-): Promise<{ kpis: FinancialKPIs; monthlyPnL: MonthlyPnL[]; exportMonthly: MonthlyPnL[]; exportMonthlyByBookings: MonthlyPnL[]; payoutBreakdown: PayoutBreakdown; granularity: ChartGranularity; expensesInPeriod: Expense[]; channelBreakdown: ChannelBreakdownRow[] }> => {
+): Promise<{ kpis: FinancialKPIs; monthlyPnL: MonthlyPnL[]; exportMonthly: MonthlyPnL[]; exportMonthlyByBookings: MonthlyPnL[]; payoutBreakdown: PayoutBreakdown; granularity: ChartGranularity; expensesInPeriod: Expense[]; channelBreakdown: ChannelBreakdownRow[]; payoutAnalysis: PayoutAnalysisInput }> => {
   const propertyIds: string[] | undefined = Array.isArray(propertyIdOrIds)
     ? (propertyIdOrIds.length > 0 ? propertyIdOrIds : undefined)
     : (propertyIdOrIds ? [propertyIdOrIds] : undefined);
@@ -972,7 +1103,9 @@ export const computeFinancials = async (
 
   const channelBreakdown = buildChannelBreakdown(bookings, expenses, range);
 
-  return { kpis, monthlyPnL, exportMonthly, exportMonthlyByBookings, payoutBreakdown, granularity, expensesInPeriod, channelBreakdown };
+  const payoutAnalysis: PayoutAnalysisInput = { bookings, expenses, adjustments, range, chartRange, granularity };
+
+  return { kpis, monthlyPnL, exportMonthly, exportMonthlyByBookings, payoutBreakdown, granularity, expensesInPeriod, channelBreakdown, payoutAnalysis };
 };
 
 // ─── Internals exportados solo para pruebas unitarias ─────────────────────────

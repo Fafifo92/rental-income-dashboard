@@ -46,6 +46,10 @@ export interface DisplayBooking {
   banked_adjustments_total?: number;
   /** Neto al banco = net_payout + ajustes bancarizados. */
   net_to_bank?: number | null;
+  /** Fecha en que se hizo la reservación (import Airbnb). */
+  booked_at?: string | null;
+  /** Datos crudos del import (raw_data.airbnb: payouts, tarifas). */
+  raw_data?: Record<string, unknown> | null;
 }
 
 export interface BookingForm {

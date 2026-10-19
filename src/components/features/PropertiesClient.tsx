@@ -4,9 +4,11 @@ import { useAuth } from '../../lib/useAuth';
 import { listProperties } from '../../services/properties';
 import { listPropertyGroups } from '../../services/propertyGroups';
 import { listPropertyTags, listAllTagAssignments } from '../../services/propertyTags';
+import { listVendors } from '../../services/vendors';
+import { listAllVendorProperties } from '../../services/vendorProperties';
 import type { PropertyGroupRow, PropertyTagRow, PropertyTagAssignmentRow } from '@/types/database';
 import { DEMO_PROPERTIES, type Property } from './properties/propertyTypes';
-import PropertyCard from './properties/PropertyCard';
+import PropertyCard, { type PropertyUtilityRef } from './properties/PropertyCard';
 import PropertyModal from './properties/PropertyModal';
 import PropertyAssignModal from './properties/PropertyAssignModal';
 import GroupsManagerModal from './properties/GroupsManagerModal';
@@ -21,6 +23,7 @@ export default function PropertiesClient() {
   const [groups, setGroups]           = useState<PropertyGroupRow[]>([]);
   const [tags, setTags]               = useState<PropertyTagRow[]>([]);
   const [tagAssigns, setTagAssigns]   = useState<PropertyTagAssignmentRow[]>([]);
+  const [utilitiesByProperty, setUtilitiesByProperty] = useState<Map<string, PropertyUtilityRef[]>>(new Map());
   const [loading, setLoading]         = useState(true);
   const [showModal, setShowModal]     = useState(false);
   const [showGroupsMgr, setShowGroupsMgr] = useState(false);
@@ -43,12 +46,30 @@ export default function PropertiesClient() {
       listPropertyGroups(),
       listPropertyTags(),
       listAllTagAssignments(),
-    ]).then(([propRes, gRes, tRes, aRes]) => {
+      listVendors(),
+      listAllVendorProperties(),
+    ]).then(([propRes, gRes, tRes, aRes, vRes, vpRes]) => {
       if (cancelled) return;
       setProperties(propRes.error ? [] : (propRes.data as Property[]));
       if (gRes.data) setGroups(gRes.data);
       if (tRes.data) setTags(tRes.data);
       if (aRes.data) setTagAssigns(aRes.data);
+      // Servicios públicos (y cualquier proveedor con referencia) por propiedad
+      const vendorById = new Map((vRes.data ?? []).map(v => [v.id, v]));
+      const byProp = new Map<string, PropertyUtilityRef[]>();
+      for (const vp of vpRes.data ?? []) {
+        const v = vendorById.get(vp.vendor_id);
+        if (!v || !v.active) continue;
+        const code = vp.reference_code?.trim() || null;
+        if (v.kind !== 'utility' && !code) continue;
+        const arr = byProp.get(vp.property_id) ?? [];
+        arr.push({ vendorId: v.id, vendorName: v.name, kind: v.kind, code, dayOfMonth: v.day_of_month });
+        byProp.set(vp.property_id, arr);
+      }
+      for (const arr of byProp.values()) {
+        arr.sort((a, b) => Number(b.kind === 'utility') - Number(a.kind === 'utility') || a.vendorName.localeCompare(b.vendorName));
+      }
+      setUtilitiesByProperty(byProp);
       setLoading(false);
     }).catch(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
@@ -188,6 +209,7 @@ export default function PropertiesClient() {
               isDemo={isDemo}
               group={p.group_id ? groupById.get(p.group_id) : undefined}
               tags={tagsByPropertyId.get(p.id) ?? []}
+              utilities={utilitiesByProperty.get(p.id) ?? []}
               onEdit={!isDemo ? () => setEditing(p) : undefined}
             />
           ))}
@@ -214,6 +236,7 @@ export default function PropertiesClient() {
                     isDemo={isDemo}
                     group={p.group_id ? groupById.get(p.group_id) : undefined}
                     tags={tagsByPropertyId.get(p.id) ?? []}
+                    utilities={utilitiesByProperty.get(p.id) ?? []}
                     onEdit={() => setEditing(p)}
                   />
                 ))}

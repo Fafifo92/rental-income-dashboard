@@ -312,6 +312,7 @@ function ServicesTab({
               <tr>
                 <th className="text-left px-5 py-2">Servicio</th>
                 <th className="text-left px-5 py-2">Categoría</th>
+                <th className="text-left px-5 py-2">Referencia de pago</th>
                 <th className="text-right px-5 py-2">Esta propiedad paga</th>
                 <th className="text-right px-5 py-2">Día / mes</th>
               </tr>
@@ -326,6 +327,7 @@ function ServicesTab({
                   <tr key={vp.id} className="hover:bg-slate-50">
                     <td className="px-5 py-2 font-medium text-slate-800">{vendor.name}</td>
                     <td className="px-5 py-2 text-slate-500 text-xs">{vendor.category ?? '—'}</td>
+                    <td className="px-5 py-2 text-xs font-mono text-slate-700">{vp.reference_code?.trim() || <span className="font-sans text-slate-400">—</span>}</td>
                     <td className="px-5 py-2 text-right text-slate-700 text-sm">{pagaTxt}</td>
                     <td className="px-5 py-2 text-right text-slate-500 text-xs">
                       {vendor.day_of_month != null ? `día ${vendor.day_of_month}` : '—'}

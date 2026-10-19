@@ -87,6 +87,19 @@ export default function VendorsClient(): JSX.Element {
     return m;
   }, [allVps]);
 
+  const refsByVendor = useMemo(() => {
+    const m = new Map<string, { property: string; code: string }[]>();
+    for (const vp of allVps) {
+      const code = vp.reference_code?.trim();
+      if (!code) continue;
+      const property = properties.find(p => p.id === vp.property_id)?.name ?? vp.property_id.slice(0, 8);
+      const arr = m.get(vp.vendor_id) ?? [];
+      arr.push({ property, code });
+      m.set(vp.vendor_id, arr);
+    }
+    return m;
+  }, [allVps, properties]);
+
   const propNamesByVendor = useMemo(() => {
     const m = new Map<string, string[]>();
     for (const vp of allVps) {
@@ -131,6 +144,7 @@ export default function VendorsClient(): JSX.Element {
       propertyId: vp.property_id,
       sharePercent: vp.share_percent,
       fixedAmount: vp.fixed_amount,
+      referenceCode: vp.reference_code ?? '',
     }));
     setForm({
       name: v.name,
@@ -155,8 +169,15 @@ export default function VendorsClient(): JSX.Element {
     setForm(f => {
       const exists = f.props.find(p => p.propertyId === propertyId);
       if (exists) return { ...f, props: f.props.filter(p => p.propertyId !== propertyId) };
-      return { ...f, props: [...f.props, { propertyId, sharePercent: null, fixedAmount: null }] };
+      return { ...f, props: [...f.props, { propertyId, sharePercent: null, fixedAmount: null, referenceCode: '' }] };
     });
+  };
+
+  const setPropRef = (propertyId: string, raw: string) => {
+    setForm(f => ({
+      ...f,
+      props: f.props.map(p => (p.propertyId === propertyId ? { ...p, referenceCode: raw } : p)),
+    }));
   };
 
   const setPropShare = (propertyId: string, raw: string) => {
@@ -223,8 +244,9 @@ export default function VendorsClient(): JSX.Element {
         <div className="flex-1 min-w-0">
           <h1 className="text-3xl font-bold text-slate-800">Proveedores y gastos del negocio</h1>
           <p className="text-sm text-slate-500 mt-1">
-            Aquí van los <strong>gastos del rubro</strong>: suscripciones SaaS, persona que administra, contador, predial, impuestos, mantenimiento o seguros.{' '}
-            Los <strong>servicios públicos</strong> (luz, agua, gas, internet) se configuran como gasto recurrente dentro de cada propiedad. El aseo va por su propio módulo.
+            Aquí van los <strong>servicios públicos</strong> (luz, agua, gas, internet: un proveedor por empresa, con el
+            n° de contrato o referencia de pago de cada propiedad) y los <strong>gastos del rubro</strong>: suscripciones SaaS,
+            administración, contador, predial, impuestos, mantenimiento o seguros. El aseo va por su propio módulo.
           </p>
         </div>
         <button
@@ -314,6 +336,7 @@ export default function VendorsClient(): JSX.Element {
           vendors={filtered}
           months={months}
           propsCountByVendor={propsCountByVendor}
+          refsByVendor={refsByVendor}
           billByVendorMonth={billByVendorMonth}
           onDeleteBill={handleDeleteBill}
           onPay={(v, ym, estimated) => setPaying({ vendor: v, ym, estimated })}
@@ -345,6 +368,7 @@ export default function VendorsClient(): JSX.Element {
             toggleProp={toggleProp}
             setPropShare={setPropShare}
             setPropFixed={setPropFixed}
+            setPropRef={setPropRef}
             onSave={handleSave}
             onClose={() => setModalOpen(false)}
           />

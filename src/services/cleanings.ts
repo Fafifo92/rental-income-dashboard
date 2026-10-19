@@ -389,6 +389,77 @@ export const updateCleaning = async (
   return { data: toCleaning(data as BookingCleaningRow), error: null };
 };
 
+export type CleaningDetailsPatch = Partial<Pick<BookingCleaning,
+  'cleaner_id' | 'fee' | 'supplies_amount' | 'reimburse_to_cleaner' | 'notes' | 'done_date'>>;
+
+/**
+ * Edita un aseo ya asignado (tarifa, insumos, persona, fecha, notas).
+ * Si ya estaba PAGADO, mantiene consistentes los gastos que creó el pago
+ * (paySingleCleaning / payoutCleanerConsolidated): «Aseo» con la tarifa y
+ * «Insumos de aseo» con los insumos reembolsados.
+ */
+export const updateCleaningDetails = async (
+  cleaning: BookingCleaning,
+  patch: CleaningDetailsPatch,
+): Promise<ServiceResult<BookingCleaning>> => {
+  if (demoBlockWrite('editar aseo')) return demoWriteBlockedResult<BookingCleaning>();
+  const upd = await updateCleaning(cleaning.id, patch);
+  if (upd.error || !upd.data) return upd;
+  if (cleaning.status !== 'paid' || !cleaning.cleaner_id) return upd;
+
+  const next = upd.data;
+  const { data: rows, error: exErr } = await supabase
+    .from('expenses')
+    .select('*')
+    .eq('booking_id', cleaning.booking_id)
+    .eq('vendor_id', cleaning.cleaner_id)
+    .eq('subcategory', 'cleaning');
+  if (exErr) return { data: null, error: `Aseo actualizado, pero no se pudieron revisar sus gastos: ${exErr.message}` };
+  const exps = (rows ?? []) as ExpenseRow[];
+  const aseo = exps.find(e => e.category === 'Aseo');
+  const insumos = exps.find(e => e.category === 'Insumos de aseo');
+
+  let cleanerName: string | null = null;
+  if (next.cleaner_id && next.cleaner_id !== cleaning.cleaner_id) {
+    const { data: v } = await supabase.from('vendors').select('name').eq('id', next.cleaner_id).maybeSingle();
+    cleanerName = v?.name ?? null;
+  }
+  const vendorPatch = next.cleaner_id !== cleaning.cleaner_id
+    ? { vendor_id: next.cleaner_id, ...(cleanerName ? { vendor: cleanerName } : {}) }
+    : {};
+
+  const errors: string[] = [];
+  if (aseo) {
+    const { error } = next.fee > 0
+      ? await supabase.from('expenses').update({ amount: next.fee, ...vendorPatch }).eq('id', aseo.id)
+      : await supabase.from('expenses').delete().eq('id', aseo.id);
+    if (error) errors.push(error.message);
+  }
+  const wantSupplies = next.reimburse_to_cleaner && next.supplies_amount > 0;
+  if (wantSupplies && insumos) {
+    const { error } = await supabase.from('expenses').update({ amount: next.supplies_amount, ...vendorPatch }).eq('id', insumos.id);
+    if (error) errors.push(error.message);
+  } else if (wantSupplies && !insumos) {
+    const base = aseo ?? exps[0];
+    if (base) {
+      const { id: _id, created_at: _created, ...rest } = base;
+      const { error } = await supabase.from('expenses').insert({
+        ...rest,
+        ...vendorPatch,
+        category: 'Insumos de aseo',
+        amount: next.supplies_amount,
+        description: (base.description ?? '').replace(/^Aseo –/, 'Insumos de aseo –') || 'Insumos de aseo',
+      });
+      if (error) errors.push(error.message);
+    }
+  } else if (!wantSupplies && insumos) {
+    const { error } = await supabase.from('expenses').delete().eq('id', insumos.id);
+    if (error) errors.push(error.message);
+  }
+  if (errors.length > 0) return { data: null, error: `Aseo actualizado, pero falló el ajuste de gastos: ${errors.join('; ')}` };
+  return upd;
+};
+
 export const deleteCleaning = async (id: string): Promise<ServiceResult<true>> => {
   if (demoBlockWrite('eliminar limpieza')) return demoWriteBlockedResult<true>();
   const { data: cleaning, error: fetchErr } = await supabase

@@ -10,9 +10,10 @@ export const KINDS: { value: VendorKind; label: string; icon: string; descriptio
   { value: 'other',            label: 'Otro',                 icon: '📌', description: 'Cualquier otro proveedor recurrente.', group: 'business' },
 ];
 
-// Tipos visibles al CREAR/EDITAR. Excluye 'utility' (va como recurrente por propiedad)
-// y 'cleaner' (va por su propio módulo).
-export const KINDS_FORM = KINDS.filter(k => k.group === 'business');
+// Tipos visibles al CREAR/EDITAR. Incluye 'utility' (servicios públicos: un
+// proveedor por empresa —Air-e, Gases del Caribe…— con la referencia de pago
+// de cada propiedad). Excluye 'cleaner' (va por su propio módulo).
+export const KINDS_FORM = KINDS;
 
 export const kindLabel       = (k: VendorKind) => KINDS.find(x => x.value === k)?.label ?? (k === 'cleaner' ? 'Aseo (legacy)' : k);
 export const kindIcon        = (k: VendorKind) => KINDS.find(x => x.value === k)?.icon  ?? '📌';
@@ -38,6 +39,8 @@ export type PropShare = {
   propertyId: string;
   sharePercent: number | null;
   fixedAmount: number | null;
+  /** N° de contrato / referencia de pago de esta propiedad en el servicio. */
+  referenceCode: string;
 };
 
 export interface VendorForm {

@@ -11,7 +11,7 @@ import { listBookings, type BookingWithListingRow } from '@/services/bookings';
 import { listAllBookingAdjustmentsForExport } from '@/services/bookingAdjustments';
 import { getBookingStatus, type DerivedBookingStatus } from '@/lib/bookingStatus';
 import { makeBackdropHandlers } from '@/lib/useBackdropClose';
-import type { PropertyRow, PropertyGroupRow, PropertyTagRow, PropertyTagAssignmentRow } from '@/types/database';
+import type { BankAccountRow, PropertyRow, PropertyGroupRow, PropertyTagRow, PropertyTagAssignmentRow } from '@/types/database';
 import PropertyMultiSelect from '@/components/PropertyMultiSelectFilter';
 import { todayISO } from '@/lib/dateUtils';
 
@@ -27,8 +27,25 @@ const STATUS_OPTIONS: { value: DerivedBookingStatus; label: string; emoji: strin
   { value: 'cancelled',       label: 'Canceladas',      emoji: '🔴' },
 ];
 
+/** Mismos valores que BookingsFilterBar / BookingFormModal. '' = sin canal registrado. */
+const CHANNEL_OPTIONS: { value: string; label: string }[] = [
+  { value: 'airbnb',  label: 'Airbnb' },
+  { value: 'booking', label: 'Booking.com' },
+  { value: 'vrbo',    label: 'Vrbo' },
+  { value: 'direct',  label: 'Directo' },
+  { value: 'other',   label: 'Otro' },
+  { value: '',        label: 'Sin canal' },
+];
+
+type PaymentFilter = 'all' | 'paid' | 'pending';
+
+/** Valor especial del filtro de cuenta: reservas sin cuenta de payout. */
+const NO_ACCOUNT = '__none__';
+
 interface Props {
   properties: PropertyRow[];
+  bankAccounts?: BankAccountRow[];
+  defaultChannel?: string;
   groups?: PropertyGroupRow[];
   tags?: PropertyTagRow[];
   tagAssigns?: PropertyTagAssignmentRow[];
@@ -61,6 +78,8 @@ function buildQuickPresets() {
 
 export default function BookingsExportModal({
   properties, groups = [], tags = [], tagAssigns = [],
+  bankAccounts = [],
+  defaultChannel = '',
   defaultPropertyIds = [],
   defaultDateFrom = '',
   defaultDateTo = '',
@@ -77,6 +96,12 @@ export default function BookingsExportModal({
       : [defaultStatusFilter],
   );
   const [statuses, setStatuses] = useState<Set<DerivedBookingStatus>>(initialStatuses);
+  const [channels, setChannels] = useState<Set<string>>(
+    () => new Set(defaultChannel ? [defaultChannel] : CHANNEL_OPTIONS.map(c => c.value)),
+  );
+  const [accounts, setAccounts] = useState<Set<string>>(new Set());
+  const [payment, setPayment] = useState<PaymentFilter>('all');
+  const [includeAccount, setIncludeAccount] = useState(true);
   const [includeAdjustments, setIncludeAdjustments] = useState(false);
   const [includeCalendar,    setIncludeCalendar]    = useState(true);
   const [format, setFormat] = useState<Format>('excel');
@@ -101,15 +126,36 @@ export default function BookingsExportModal({
     );
   };
 
+  const toggleIn = (setter: React.Dispatch<React.SetStateAction<Set<string>>>, v: string) => {
+    setter(prev => {
+      const next = new Set(prev);
+      if (next.has(v)) next.delete(v); else next.add(v);
+      return next;
+    });
+  };
+
+  const accountName = new Map(bankAccounts.map(a => [a.id, a.name]));
+
   const buildTitle = () => {
-    if (dateFrom && dateTo) return `${dateFrom}_${dateTo}`;
-    if (dateFrom) return `desde-${dateFrom}`;
-    if (dateTo) return `hasta-${dateTo}`;
-    return 'todo';
+    const period = dateFrom && dateTo ? `${dateFrom}_${dateTo}`
+      : dateFrom ? `desde-${dateFrom}`
+      : dateTo ? `hasta-${dateTo}`
+      : 'todo';
+    const parts = [period];
+    if (channels.size > 0 && channels.size < CHANNEL_OPTIONS.length) {
+      parts.push([...channels].map(c => c || 'sin-canal').join('-'));
+    }
+    if (accounts.size === 1) {
+      const [only] = [...accounts];
+      parts.push(only === NO_ACCOUNT ? 'sin-cuenta' : (accountName.get(only) ?? 'cuenta').replace(/\s+/g, '-'));
+    }
+    if (payment !== 'all') parts.push(payment === 'paid' ? 'pagadas' : 'pendientes-pago');
+    return parts.join('_');
   };
 
   const handleExport = async () => {
     if (statuses.size === 0) { setError('Selecciona al menos un estado.'); return; }
+    if (channels.size === 0) { setError('Selecciona al menos un canal.'); return; }
     setError(null);
     setLoading(true);
     try {
@@ -142,8 +188,15 @@ export default function BookingsExportModal({
           checkout_done: b.checkout_done ?? false,
           status:        b.status,
         }, today);
-        return statuses.has(ds);
+        if (!statuses.has(ds)) return false;
+        if (!channels.has(b.channel ?? '')) return false;
+        const acc = b.payout_bank_account_id ?? null;
+        if (accounts.size > 0 && !accounts.has(acc ?? NO_ACCOUNT)) return false;
+        if (payment === 'paid' && !acc) return false;
+        if (payment === 'pending' && acc) return false;
+        return true;
       });
+      if (filtered.length === 0) throw new Error('Ninguna reserva cumple los filtros seleccionados.');
 
       const rows: BookingExportRow[] = filtered.map((b: BookingWithListingRow) => ({
         confirmation_code: b.confirmation_code,
@@ -158,6 +211,9 @@ export default function BookingsExportModal({
         property_name: (b.listings?.properties as { name: string } | null | undefined)?.name ?? null,
         channel_fees: b.channel_fees !== null && b.channel_fees !== undefined ? Number(b.channel_fees) : null,
         net_adjustment: includeAdjustments ? (adjMap.get(b.id) ?? 0) : null,
+        ...(includeAccount ? {
+          payout_account: b.payout_bank_account_id ? (accountName.get(b.payout_bank_account_id) ?? '—') : null,
+        } : {}),
       }));
 
       const title = buildTitle();
@@ -299,6 +355,76 @@ export default function BookingsExportModal({
             </div>
           </div>
 
+          {/* 3b. Canal */}
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-xs font-bold uppercase tracking-wider text-slate-500">Canal</label>
+              <button
+                type="button"
+                onClick={() => setChannels(prev => prev.size === CHANNEL_OPTIONS.length ? new Set() : new Set(CHANNEL_OPTIONS.map(c => c.value)))}
+                className="text-[11px] text-blue-600 hover:text-blue-800 font-medium"
+              >
+                {channels.size === CHANNEL_OPTIONS.length ? 'Ninguno' : 'Todos'}
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {CHANNEL_OPTIONS.map(opt => (
+                <label
+                  key={opt.value || 'none'}
+                  className={`flex items-center px-3 py-1.5 rounded-lg border cursor-pointer text-xs font-semibold transition-colors select-none ${
+                    channels.has(opt.value)
+                      ? 'bg-blue-50 border-blue-300 text-blue-800'
+                      : 'bg-white border-slate-200 text-slate-500 hover:border-slate-300'
+                  }`}
+                >
+                  <input type="checkbox" checked={channels.has(opt.value)} onChange={() => toggleIn(setChannels, opt.value)} className="sr-only" />
+                  {opt.label}
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {/* 3c. Cuenta y pago */}
+          <div>
+            <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">
+              Cuenta del payout
+            </label>
+            <div className="flex flex-wrap gap-2">
+              {[...bankAccounts.filter(a => a.is_active).map(a => ({ value: a.id, label: a.name })), { value: NO_ACCOUNT, label: 'Sin cuenta (pendiente)' }].map(opt => (
+                <label
+                  key={opt.value}
+                  className={`flex items-center px-3 py-1.5 rounded-lg border cursor-pointer text-xs font-semibold transition-colors select-none ${
+                    accounts.has(opt.value)
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                      : 'bg-white border-slate-200 text-slate-500 hover:border-slate-300'
+                  }`}
+                >
+                  <input type="checkbox" checked={accounts.has(opt.value)} onChange={() => toggleIn(setAccounts, opt.value)} className="sr-only" />
+                  {opt.label}
+                </label>
+              ))}
+            </div>
+            <p className="text-[11px] text-slate-400 mt-1">Sin selección = todas las cuentas.</p>
+            <div className="grid grid-cols-3 gap-2 mt-3">
+              {([
+                ['all', 'Todas'],
+                ['paid', 'Pagadas'],
+                ['pending', 'Pago pendiente'],
+              ] as const).map(([v, label]) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setPayment(v)}
+                  className={`py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                    payment === v ? 'bg-slate-800 text-white border-slate-800' : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* 4. Contenido */}
           <div>
             <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">
@@ -323,6 +449,27 @@ export default function BookingsExportModal({
                   </p>
                 </div>
               </label>
+
+              {format !== 'pdf' && (
+                <label className="flex items-start gap-3 cursor-pointer group">
+                  <div className="mt-0.5">
+                    <input
+                      type="checkbox"
+                      checked={includeAccount}
+                      onChange={e => setIncludeAccount(e.target.checked)}
+                      className="w-4 h-4 rounded border-slate-300 text-blue-600 accent-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <p className="text-sm font-semibold text-slate-800 group-hover:text-blue-700">
+                      🏦 Incluir columna «Cuenta»
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Cuenta bancaria donde llegó el payout de cada reserva
+                    </p>
+                  </div>
+                </label>
+              )}
 
               {format === 'pdf' && (
                 <label className="flex items-start gap-3 cursor-pointer group">

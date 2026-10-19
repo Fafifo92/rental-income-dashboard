@@ -77,6 +77,8 @@ export const fromRow = (row: BookingWithListingRow): DisplayBooking => {
     deposit_surplus_amount: depSurplus,
     deposit_available: depAvailable,
     adjusted_gross,
+    booked_at: row.booked_at ?? null,
+    raw_data: row.raw_data ?? null,
   };
 };
 

@@ -1,7 +1,10 @@
 import { supabase } from '@/lib/supabase/client';
 import type { ServiceResult } from './expenses';
 import type { BookingRow, DepositStatus } from '@/types/database';
-import { datesOverlap, type ParsedBooking, type ConflictEntry, type DuplicateEntry } from './etl';
+import {
+  datesOverlap, guestNamesLookAlike, mergePayoutLines, recomputeAirbnbTotals,
+  type ParsedBooking, type ConflictEntry, type DuplicateEntry, type ParsedPayoutLine, type ParsedResolution,
+} from './etl';
 import { findOrCreateListing } from './listings';
 import { inferOperationalFlags, isCancelled } from '@/lib/bookingStatus';
 import { todayISO } from '@/lib/dateUtils';
@@ -15,7 +18,58 @@ export interface ImportResult {
   upserted: number;
   skipped: number;
   errors: string[];
+  inserted?: number;
+  updated?: number;
+  /** Reservas existentes (creadas a mano) que adoptaron el código del archivo. */
+  linked?: number;
+  /** Pagos (booking_payments) creados a partir de los payouts de Airbnb. */
+  paymentsCreated?: number;
+  /** Ajustes creados a partir de «Pago de la resolución». */
+  adjustmentsCreated?: number;
+  /** Reservas que ya tenían un pago registrado a mano: no se tocó su payout. */
+  manualPayoutKept?: number;
+  /** Payouts aún en camino o sin cuenta vinculada (quedan como pendientes). */
+  payoutsPending?: number;
+  notes?: string[];
 }
+
+export interface ImportOptions {
+  /** Últimos 4 dígitos de la cuenta en Airbnb → id de bank_accounts. */
+  accountMap?: Record<string, string>;
+  /** Código del archivo → id de una reserva existente que debe adoptar ese código. */
+  links?: Record<string, string>;
+  resolutions?: ParsedResolution[];
+  today?: string;
+}
+
+/** Forma de `bookings.raw_data` para reservas importadas del historial de transacciones. */
+export interface BookingRawData {
+  source?: string;
+  imported_at?: string;
+  airbnb?: {
+    lines: ParsedPayoutLine[];
+    gross: number;
+    service_fee: number;
+    fast_pay_fee: number;
+    cleaning_fee: number;
+    pet_fee: number;
+    taxes: number;
+    /** Claves de «Pago de la resolución» ya convertidas en ajustes. */
+    resolutions?: Array<{ key: string; adjustment_id: string | null }>;
+  };
+  [key: string]: unknown;
+}
+
+/** Prefijo de las notas de los pagos que crea el importador (para distinguirlos de los manuales). */
+export const AIRBNB_PAYMENT_NOTE_PREFIX = 'Airbnb payout';
+
+const chunk = <T,>(arr: T[], size = 150): T[][] => {
+  const out: T[][] = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
+};
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 export interface BookingFilters {
   listingId?: string;
@@ -80,18 +134,33 @@ export const clearDemoBookings = (): void => {
  * Persist parsed bookings to Supabase.
  * @param bookings   Rows from the ETL parser
  * @param listingMap mapping of listing_name → property_id
+ * @param options    (historial de transacciones) cuentas, vínculos con
+ *                   reservas existentes y resoluciones a registrar.
+ *
+ * Idempotente: las líneas de payout se guardan en `raw_data.airbnb.lines` con
+ * una clave estable, así que reimportar un archivo (o uno que se solapa con el
+ * anterior) no duplica ingresos, pagos ni ajustes.
  */
 export const upsertBookings = async (
   bookings: ParsedBooking[],
   listingMap: Record<string, string>,
+  options: ImportOptions = {},
 ): Promise<ServiceResult<ImportResult>> => {
   if (demoBlockWrite('importar reservas')) return demoWriteBlockedResult<ImportResult>();
+  const today = options.today ?? todayISO();
+  const accountMap = options.accountMap ?? {};
   const errors: string[] = [];
+  const notes: string[] = [];
   const skippedCodes: string[] = [];
+  let linked = 0;
+
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return { data: null, error: 'No autenticado' };
 
   // 1. Resolve listing_name → listing_id (create listings if needed)
   const listingIdCache: Record<string, string> = {};
   for (const [listingName, propertyId] of Object.entries(listingMap)) {
+    if (!propertyId) continue;
     const result = await findOrCreateListing(propertyId, listingName);
     if (result.error) {
       errors.push(`Anuncio "${listingName}": ${result.error}`);
@@ -100,86 +169,331 @@ export const upsertBookings = async (
     }
   }
 
-  // 2. Build insert rows
+  // 2. Reservas existentes que adoptan el código del archivo (posibles duplicados
+  //    con otro código). Se renombran ANTES de buscar por código para que el
+  //    resto del flujo las trate como "ya existentes" y conserve sus datos.
+  for (const [code, bookingId] of Object.entries(options.links ?? {})) {
+    const { error } = await supabase.from('bookings').update({ confirmation_code: code }).eq('id', bookingId);
+    if (error) errors.push(`${code}: no se pudo vincular con la reserva existente (${error.message})`);
+    else linked++;
+  }
+
+  // 3. Filas existentes por código
+  type ExistingRow = Pick<BookingRow,
+    'id' | 'confirmation_code' | 'raw_data' | 'total_revenue' | 'checkin_done' | 'checkout_done' |
+    'net_payout' | 'payout_bank_account_id'>;
+  const valid = bookings.filter(b => {
+    if (!b.confirmation_code) { skippedCodes.push('(sin código)'); return false; }
+    if (!listingIdCache[b.listing_name]) { skippedCodes.push(b.confirmation_code); return false; }
+    return true;
+  });
+  const existingByCode = new Map<string, ExistingRow>();
+  for (const codes of chunk([...new Set(valid.map(b => b.confirmation_code))])) {
+    const { data, error } = await supabase
+      .from('bookings')
+      .select('id, confirmation_code, raw_data, total_revenue, checkin_done, checkout_done, net_payout, payout_bank_account_id')
+      .in('confirmation_code', codes);
+    if (error) return { data: null, error: error.message };
+    for (const r of (data ?? []) as ExistingRow[]) existingByCode.set(r.confirmation_code, r);
+  }
+
+  // 4. Construir filas (fusionando líneas de payout con las ya guardadas)
   type BookingInsert = Omit<BookingRow, 'id' | 'created_at'>;
-  const rows: BookingInsert[] = [];
+  interface Prepared {
+    booking: ParsedBooking;
+    existing: ExistingRow | undefined;
+    row: BookingInsert;
+    raw: BookingRawData | null;
+  }
+  const prepared: Prepared[] = [];
 
-  for (const b of bookings) {
-    if (!b.confirmation_code) { skippedCodes.push('(sin código)'); continue; }
-    const listingId = listingIdCache[b.listing_name];
-    if (!listingId) { skippedCodes.push(b.confirmation_code); continue; }
+  for (const incoming of valid) {
+    const existing = existingByCode.get(incoming.confirmation_code);
+    const existingRaw = (existing?.raw_data ?? null) as BookingRawData | null;
+    let b = incoming;
+    let raw: BookingRawData | null = existingRaw;
 
-    const flags = isCancelled({ status: b.status })
+    if (incoming.airbnb) {
+      const storedLines = existingRaw?.airbnb?.lines ?? [];
+      const lines = mergePayoutLines(storedLines, incoming.airbnb.lines);
+      b = recomputeAirbnbTotals({ ...incoming, airbnb: { ...incoming.airbnb, lines } }, today);
+      // Primera vez que esta reserva llega por el formato nuevo: si el archivo
+      // sólo cubre parte de sus payouts (estadía larga), no bajamos el ingreso
+      // que ya tenía (importado con el formato antiguo o a mano).
+      const hasAdjustment = lines.some(l => l.kind === 'adjustment');
+      if (existing && storedLines.length === 0 && !hasAdjustment && Number(existing.total_revenue) > b.revenue + 1) {
+        notes.push(`${b.confirmation_code}: el archivo trae ${lines.length} payout(s) por ${b.revenue.toLocaleString('es-CO')}; se conserva el ingreso registrado (${Number(existing.total_revenue).toLocaleString('es-CO')}).`);
+        b = { ...b, revenue: Number(existing.total_revenue), status: b.status === 'Cancelada' ? 'Completada' : b.status };
+      }
+      raw = {
+        ...(existingRaw ?? {}),
+        source: 'airbnb_transactions',
+        imported_at: new Date().toISOString(),
+        airbnb: {
+          ...b.airbnb!,
+          resolutions: existingRaw?.airbnb?.resolutions ?? [],
+        },
+      };
+    }
+
+    const inferred = isCancelled({ status: b.status })
       ? { checkin_done: false, checkout_done: false }
-      : inferOperationalFlags(b.start_date, b.end_date);
-    rows.push({
-      listing_id: listingId,
-      confirmation_code: b.confirmation_code,
-      guest_name: b.guest_name || null,
-      start_date: b.start_date,
-      end_date: b.end_date,
-      booked_at: null,
-      num_nights: b.num_nights,
-      num_adults: 1,
-      num_children: 0,
-      total_revenue: b.revenue,
-      status: b.status || null,
-      raw_data: null,
-      channel: 'airbnb',
-      gross_revenue: b.revenue,
-      channel_fees: null,
-      taxes_withheld: null,
-      net_payout: null,
-      payout_bank_account_id: null,
-      payout_date: null,
-      currency: 'COP',
-      exchange_rate: null,
-      notes: null,
-      checkin_done: flags.checkin_done,
-      checkout_done: flags.checkout_done,
-      inventory_checked: false,
-      operational_notes: null,
-      security_deposit: null,
-      deposit_bank_account_id: null,
-      deposit_status: 'none',
-      deposit_returned_amount: null,
-      deposit_return_date: null,
+      : inferOperationalFlags(b.start_date, b.end_date, today);
+    // Nunca "desmarcar" un check-in/out que ya estaba hecho (salida anticipada, etc.).
+    const flags = existing && !isCancelled({ status: b.status })
+      ? { checkin_done: existing.checkin_done || inferred.checkin_done, checkout_done: existing.checkout_done || inferred.checkout_done }
+      : inferred;
+
+    prepared.push({
+      booking: b,
+      existing,
+      raw,
+      row: {
+        listing_id: listingIdCache[b.listing_name],
+        confirmation_code: b.confirmation_code,
+        guest_name: b.guest_name || null,
+        start_date: b.start_date,
+        end_date: b.end_date,
+        booked_at: b.booked_at ?? null,
+        num_nights: b.num_nights,
+        num_adults: b.num_adults ?? 1,
+        num_children: b.num_children ?? 0,
+        total_revenue: b.revenue,
+        status: b.status || null,
+        raw_data: raw as Record<string, unknown> | null,
+        channel: 'airbnb',
+        gross_revenue: b.revenue,
+        channel_fees: null,
+        taxes_withheld: b.airbnb ? b.airbnb.taxes : null,
+        net_payout: null,
+        payout_bank_account_id: null,
+        payout_date: null,
+        currency: 'COP',
+        exchange_rate: null,
+        notes: null,
+        checkin_done: flags.checkin_done,
+        checkout_done: flags.checkout_done,
+        inventory_checked: false,
+        operational_notes: null,
+        security_deposit: null,
+        deposit_bank_account_id: null,
+        deposit_status: 'none',
+        deposit_returned_amount: null,
+        deposit_return_date: null,
+      },
     });
   }
 
-  if (rows.length === 0) {
-    return { data: { upserted: 0, skipped: skippedCodes.length, errors }, error: null };
+  if (prepared.length === 0 && (options.resolutions ?? []).length === 0) {
+    return { data: { upserted: 0, skipped: skippedCodes.length, errors, linked, notes }, error: null };
   }
 
-  // 3. Separar filas nuevas vs existentes (confirmation_code es UNIQUE en BD).
-  //    Las existentes se actualizan SOLO en los campos del archivo — un upsert
-  //    completo borraría payout, notas, depósitos y demás datos manuales.
-  const codes = rows.map(r => r.confirmation_code);
-  const { data: existingRows, error: exErr } = await supabase
-    .from('bookings')
-    .select('confirmation_code')
-    .in('confirmation_code', codes);
-  if (exErr) return { data: null, error: exErr.message };
-
-  const existingCodes = new Set((existingRows ?? []).map(r => r.confirmation_code));
-  const inserts = rows.filter(r => !existingCodes.has(r.confirmation_code));
-  const updates = rows.filter(r => existingCodes.has(r.confirmation_code));
-
-  let upserted = 0;
-
-  if (inserts.length > 0) {
+  // 5. Insertar nuevas
+  const idByCode = new Map<string, string>();
+  for (const p of prepared) if (p.existing) idByCode.set(p.booking.confirmation_code, p.existing.id);
+  const inserts = prepared.filter(p => !p.existing);
+  let inserted = 0;
+  for (const part of chunk(inserts, 100)) {
     const { data, error } = await supabase
       .from('bookings')
-      .insert(inserts)
-      .select('id');
+      .insert(part.map(p => p.row))
+      .select('id, confirmation_code');
     if (error) return { data: null, error: error.message };
-    upserted += data.length;
+    for (const r of data ?? []) idByCode.set(r.confirmation_code, r.id);
+    inserted += data?.length ?? 0;
   }
 
-  for (const r of updates) {
-    const { error } = await supabase
-      .from('bookings')
-      .update({
+  // 6. Payouts → booking_payments (sólo historial de transacciones)
+  let paymentsCreated = 0;
+  let manualPayoutKept = 0;
+  let payoutsPending = 0;
+  const payoutPatch = new Map<string, Partial<BookingInsert>>();
+  const txPrepared = prepared.filter(p => p.booking.airbnb && p.raw?.airbnb);
+  const txIds = txPrepared.map(p => idByCode.get(p.booking.confirmation_code)).filter((x): x is string => !!x);
+
+  const paymentsByBooking = new Map<string, Array<{ amount: number; bank_account_id: string | null; payment_date: string | null; notes: string | null }>>();
+  for (const ids of chunk(txIds)) {
+    const { data, error } = await supabase
+      .from('booking_payments')
+      .select('booking_id, amount, bank_account_id, payment_date, notes')
+      .in('booking_id', ids);
+    if (error) return { data: null, error: error.message };
+    for (const p of data ?? []) {
+      const arr = paymentsByBooking.get(p.booking_id) ?? [];
+      arr.push({ amount: Number(p.amount), bank_account_id: p.bank_account_id, payment_date: p.payment_date, notes: p.notes });
+      paymentsByBooking.set(p.booking_id, arr);
+    }
+  }
+
+  interface PendingPayment {
+    bookingId: string;
+    lines: ParsedPayoutLine[];
+    insert: { booking_id: string; owner_id: string; amount: number; bank_account_id: string; payment_date: string; notes: string };
+  }
+  const pendingPayments: PendingPayment[] = [];
+
+  for (const p of txPrepared) {
+    const bookingId = idByCode.get(p.booking.confirmation_code);
+    if (!bookingId || !p.raw?.airbnb) continue;
+    const existingPays = paymentsByBooking.get(bookingId) ?? [];
+    const hasManual =
+      existingPays.some(x => !(x.notes ?? '').startsWith(AIRBNB_PAYMENT_NOTE_PREFIX)) ||
+      (existingPays.length === 0 && p.existing?.payout_bank_account_id != null && p.existing?.net_payout != null);
+    const open = p.raw.airbnb.lines.filter(l => !l.payment_id);
+    if (hasManual) {
+      // Ya conciliada a mano: no duplicamos el ingreso en la cuenta.
+      if (open.length > 0) manualPayoutKept++;
+      for (const l of open) l.payment_id = 'manual';
+      continue;
+    }
+    const groups = new Map<string, ParsedPayoutLine[]>();
+    for (const l of open) {
+      if (!l.payout_group) { payoutsPending++; continue; }
+      const arr = groups.get(l.payout_group) ?? [];
+      arr.push(l);
+      groups.set(l.payout_group, arr);
+    }
+    for (const lines of groups.values()) {
+      const first = lines[0];
+      const net = round2(lines.reduce((s, l) => s + l.amount, 0));
+      if (net < 1) { for (const l of lines) l.payment_id = 'skip'; continue; }
+      const accountId = first.account_mask ? accountMap[first.account_mask] : undefined;
+      if (!first.arrival_date || first.arrival_date > today || !accountId) { payoutsPending++; continue; }
+      const usd = first.payout_currency && first.payout_currency !== 'COP'
+        ? lines.reduce((s, l) => s + (l.payout_amount ?? 0), 0)
+        : 0;
+      const usdNote = usd > 0
+        ? ` · ${first.payout_currency} ${usd.toFixed(2)} (TRM implícita ${(net / usd).toFixed(2)})`
+        : '';
+      pendingPayments.push({
+        bookingId,
+        lines,
+        insert: {
+          booking_id: bookingId,
+          owner_id: user.id,
+          amount: net,
+          bank_account_id: accountId,
+          payment_date: first.arrival_date,
+          notes: `${AIRBNB_PAYMENT_NOTE_PREFIX} ${first.date}${first.payout_reference ? ` · ${first.payout_reference}` : ''}${usdNote}`,
+        },
+      });
+    }
+  }
+
+  for (const part of chunk(pendingPayments, 100)) {
+    const { data, error } = await supabase
+      .from('booking_payments')
+      .insert(part.map(x => x.insert))
+      .select('id, booking_id, amount, bank_account_id, payment_date, notes');
+    if (error) { errors.push(`Pagos: ${error.message}`); continue; }
+    // PostgREST devuelve las filas en el orden de inserción.
+    (data ?? []).forEach((row, i) => {
+      const pp = part[i];
+      if (!pp || row.booking_id !== pp.bookingId) return;
+      for (const l of pp.lines) l.payment_id = row.id;
+      const arr = paymentsByBooking.get(pp.bookingId) ?? [];
+      arr.push({ amount: Number(row.amount), bank_account_id: row.bank_account_id, payment_date: row.payment_date, notes: row.notes });
+      paymentsByBooking.set(pp.bookingId, arr);
+      paymentsCreated++;
+    });
+  }
+
+  // Resumen de payout en la reserva (mismo modelo que BookingPayoutModal:
+  // net_payout = Σ pagos, channel_fees = bruto − neto).
+  for (const p of txPrepared) {
+    const bookingId = idByCode.get(p.booking.confirmation_code);
+    if (!bookingId) continue;
+    const pays = (paymentsByBooking.get(bookingId) ?? []);
+    if (pays.length === 0 || pays.some(x => !(x.notes ?? '').startsWith(AIRBNB_PAYMENT_NOTE_PREFIX))) continue;
+    const net = round2(pays.reduce((s, x) => s + x.amount, 0));
+    const latest = [...pays].sort((a, b) => (b.payment_date ?? '').localeCompare(a.payment_date ?? ''))[0];
+    const usdLines = p.raw!.airbnb!.lines.filter(l => l.payout_currency && l.payout_currency !== 'COP' && (l.payout_amount ?? 0) > 0);
+    const usdTotal = usdLines.reduce((s, l) => s + (l.payout_amount ?? 0), 0);
+    const copOfUsd = usdLines.reduce((s, l) => s + l.amount, 0);
+    payoutPatch.set(bookingId, {
+      net_payout: net,
+      channel_fees: round2(Math.max(0, p.booking.revenue - net)),
+      payout_bank_account_id: latest?.bank_account_id ?? null,
+      payout_date: latest?.payment_date ?? null,
+      ...(usdTotal > 0 ? { exchange_rate: round2(copOfUsd / usdTotal) } : {}),
+    });
+  }
+
+  // 7. «Pago de la resolución» → booking_adjustments
+  let adjustmentsCreated = 0;
+  const resolutions = options.resolutions ?? [];
+  const rawByBookingId = new Map<string, BookingRawData>();
+  for (const p of prepared) {
+    const id = idByCode.get(p.booking.confirmation_code);
+    if (id && p.raw) rawByBookingId.set(id, p.raw);
+  }
+  if (resolutions.length > 0) {
+    // Reservas que no venían en el archivo pero sí existen en BD
+    const missing = [...new Set(resolutions.map(r => r.confirmation_code))].filter(c => !idByCode.has(c));
+    for (const codes of chunk(missing)) {
+      const { data } = await supabase.from('bookings').select('id, confirmation_code, raw_data').in('confirmation_code', codes);
+      for (const r of data ?? []) {
+        idByCode.set(r.confirmation_code, r.id);
+        rawByBookingId.set(r.id, (r.raw_data ?? {}) as BookingRawData);
+      }
+    }
+    const resBookingIds = [...new Set(resolutions.map(r => idByCode.get(r.confirmation_code)).filter((x): x is string => !!x))];
+    const adjByBooking = new Map<string, Array<{ kind: string; amount: number }>>();
+    for (const ids of chunk(resBookingIds)) {
+      const { data } = await supabase.from('booking_adjustments').select('booking_id, kind, amount').in('booking_id', ids);
+      for (const a of data ?? []) {
+        const arr = adjByBooking.get(a.booking_id) ?? [];
+        arr.push({ kind: a.kind, amount: Number(a.amount) });
+        adjByBooking.set(a.booking_id, arr);
+      }
+    }
+    let unmatched = 0;
+    for (const r of resolutions) {
+      const bookingId = idByCode.get(r.confirmation_code);
+      if (!bookingId) { unmatched++; continue; }
+      const raw = rawByBookingId.get(bookingId) ?? {};
+      const airbnb = raw.airbnb ?? { lines: [], gross: 0, service_fee: 0, fast_pay_fee: 0, cleaning_fee: 0, pet_fee: 0, taxes: 0 };
+      const done = airbnb.resolutions ?? [];
+      if (done.some(x => x.key === r.key)) continue;
+      // ¿Ya registrado a mano? (mismo tipo y monto)
+      const existingAdj = adjByBooking.get(bookingId) ?? [];
+      const manualIdx = existingAdj.findIndex(a => a.kind === r.kind && Math.abs(a.amount - r.amount) < 1);
+      let adjustmentId: string | null = null;
+      if (manualIdx >= 0) {
+        existingAdj.splice(manualIdx, 1);
+      } else {
+        const arrived = !!r.arrival_date && r.arrival_date <= today;
+        const { data, error } = await supabase
+          .from('booking_adjustments')
+          .insert({
+            booking_id: bookingId,
+            kind: r.kind,
+            amount: r.amount,
+            description: `${r.description} (Airbnb)`,
+            date: r.date,
+            bank_account_id: arrived && r.account_mask ? accountMap[r.account_mask] ?? null : null,
+          })
+          .select('id')
+          .single();
+        if (error) { errors.push(`Resolución ${r.confirmation_code}: ${error.message}`); continue; }
+        adjustmentId = data.id;
+        adjustmentsCreated++;
+      }
+      rawByBookingId.set(bookingId, { ...raw, airbnb: { ...airbnb, resolutions: [...done, { key: r.key, adjustment_id: adjustmentId }] } });
+    }
+    if (unmatched > 0) notes.push(`${unmatched} pago(s) de resolución no se registraron: su reserva no está en el archivo ni en la base de datos.`);
+  }
+
+  // 8. Actualizar existentes + guardar raw_data/payout en todas las del formato nuevo
+  let updated = 0;
+  const preparedIds = new Set<string>();
+  for (const p of prepared) {
+    const id = idByCode.get(p.booking.confirmation_code);
+    if (!id) continue;
+    preparedIds.add(id);
+    const r = p.row;
+    const patch: Partial<BookingInsert> = {
+      ...(p.existing ? {
         listing_id: r.listing_id,
         guest_name: r.guest_name,
         start_date: r.start_date,
@@ -190,17 +504,41 @@ export const upsertBookings = async (
         status: r.status,
         checkin_done: r.checkin_done,
         checkout_done: r.checkout_done,
-      })
-      .eq('confirmation_code', r.confirmation_code);
-    if (error) {
-      errors.push(`${r.confirmation_code}: ${error.message}`);
-    } else {
-      upserted++;
-    }
+        ...(p.booking.booked_at ? { booked_at: p.booking.booked_at } : {}),
+        // Huéspedes: sólo si vienen en el archivo o se escribieron en la vista previa
+        ...(p.booking.num_adults != null ? { num_adults: p.booking.num_adults } : {}),
+        ...(p.booking.num_children != null ? { num_children: p.booking.num_children } : {}),
+        ...(p.booking.airbnb ? { taxes_withheld: r.taxes_withheld } : {}),
+      } : {}),
+      ...(p.booking.airbnb ? { raw_data: (rawByBookingId.get(id) ?? p.raw) as Record<string, unknown> | null } : {}),
+      ...(payoutPatch.get(id) ?? {}),
+    };
+    if (Object.keys(patch).length === 0) continue;
+    const { error } = await supabase.from('bookings').update(patch).eq('id', id);
+    if (error) errors.push(`${p.booking.confirmation_code}: ${error.message}`);
+    else if (p.existing) updated++;
+  }
+  // Reservas tocadas sólo por resoluciones
+  for (const [id, raw] of rawByBookingId) {
+    if (preparedIds.has(id)) continue;
+    const { error } = await supabase.from('bookings').update({ raw_data: raw as Record<string, unknown> }).eq('id', id);
+    if (error) errors.push(`raw_data ${id}: ${error.message}`);
   }
 
   return {
-    data: { upserted, skipped: skippedCodes.length, errors },
+    data: {
+      upserted: inserted + updated,
+      inserted,
+      updated,
+      skipped: skippedCodes.length,
+      errors,
+      linked,
+      paymentsCreated,
+      adjustmentsCreated,
+      manualPayoutKept,
+      payoutsPending,
+      notes,
+    },
     error: null,
   };
 };
@@ -599,44 +937,70 @@ export const listTodayActivity = async (
 
 // ─── Import conflict detection ────────────────────────────────────────────────
 
+interface PropertyBookingRow {
+  id: string;
+  confirmation_code: string;
+  guest_name: string | null;
+  start_date: string;
+  end_date: string;
+  listing_id: string;
+  num_nights: number;
+  status: string | null;
+  total_revenue: number | null;
+  channel: string | null;
+  notes: string | null;
+  payout_date: string | null;
+  payout_bank_account_id: string | null;
+  listings?: { external_name: string | null; property_id: string } | null;
+}
+
+/** Todas las reservas de las propiedades destino del import (de CUALQUIER anuncio/canal). */
+const fetchBookingsForProperties = async (
+  propertyIds: string[],
+): Promise<ServiceResult<{ rows: PropertyBookingRow[]; listingToProperty: Map<string, string> }>> => {
+  if (propertyIds.length === 0) return { data: { rows: [], listingToProperty: new Map() }, error: null };
+  const { data: listings, error: lErr } = await supabase
+    .from('listings')
+    .select('id, property_id')
+    .in('property_id', propertyIds);
+  if (lErr) return { data: null, error: lErr.message };
+  const listingToProperty = new Map((listings ?? []).map(l => [l.id, l.property_id]));
+  const listingIds = [...listingToProperty.keys()];
+  const rows: PropertyBookingRow[] = [];
+  for (const ids of chunk(listingIds)) {
+    const { data, error } = await supabase
+      .from('bookings')
+      .select('id, confirmation_code, guest_name, start_date, end_date, listing_id, num_nights, status, total_revenue, channel, notes, payout_date, payout_bank_account_id, listings(external_name, property_id)')
+      .in('listing_id', ids);
+    if (error) return { data: null, error: error.message };
+    rows.push(...((data ?? []) as unknown as PropertyBookingRow[]));
+  }
+  return { data: { rows, listingToProperty }, error: null };
+};
+
 /**
  * Detects bookings in the uploaded file that overlap with existing DB bookings
- * for the same listing. Same confirmation_code = upsert (not a conflict).
- * Cancelled bookings on either side are excluded.
+ * of the same PROPERTY (any listing / channel). Same confirmation_code = upsert
+ * (not a conflict). Cancelled bookings on either side are excluded.
+ *
+ * Antes sólo se comparaba contra el anuncio con el mismo nombre exacto, así que
+ * una reserva manual en otro anuncio de la misma propiedad (canal directo,
+ * anuncio renombrado) nunca se detectaba y quedaba duplicada.
+ *
+ * @param ignoreBookingIds reservas existentes que se van a vincular al archivo
+ *                         (no cuentan como conflicto).
  */
 export const detectDbConflicts = async (
   bookings: ParsedBooking[],
   listingNameToPropertyId: Record<string, string>,
+  ignoreBookingIds: string[] = [],
 ): Promise<ServiceResult<ConflictEntry[]>> => {
-  const propertyIds = [...new Set(Object.values(listingNameToPropertyId))];
-  if (propertyIds.length === 0) return { data: [], error: null };
-
-  const { data: listings, error: lErr } = await supabase
-    .from('listings')
-    .select('id, external_name, property_id')
-    .in('property_id', propertyIds);
-  if (lErr) return { data: null, error: lErr.message };
-
-  const nameToListingId: Record<string, string> = {};
-  for (const l of listings ?? []) {
-    if (listingNameToPropertyId[l.external_name] === l.property_id) {
-      nameToListingId[l.external_name] = l.id;
-    }
-  }
-
-  const listingIds = [...new Set(Object.values(nameToListingId))];
-  if (listingIds.length === 0) return { data: [], error: null };
-
-  const { data: existing, error: bErr } = await supabase
-    .from('bookings')
-    .select('id, confirmation_code, guest_name, start_date, end_date, listing_id, num_nights, status')
-    .in('listing_id', listingIds);
-  if (bErr) return { data: null, error: bErr.message };
-
-  const listingIdToName: Record<string, string> = {};
-  for (const [name, id] of Object.entries(nameToListingId)) {
-    listingIdToName[id] = name;
-  }
+  const propertyIds = [...new Set(Object.values(listingNameToPropertyId).filter(Boolean))];
+  const res = await fetchBookingsForProperties(propertyIds);
+  if (res.error || !res.data) return { data: null, error: res.error ?? 'Error' };
+  const { rows: existing, listingToProperty } = res.data;
+  const ignore = new Set(ignoreBookingIds);
+  const incomingCodes = new Set(bookings.map(b => b.confirmation_code));
 
   const conflicts: ConflictEntry[] = [];
   const seen = new Set<string>();
@@ -644,12 +1008,15 @@ export const detectDbConflicts = async (
   for (const incoming of bookings) {
     if (!incoming.start_date || !incoming.end_date) continue;
     if (incoming.status?.toLowerCase().includes('cancel')) continue;
-    const listingId = nameToListingId[incoming.listing_name];
-    if (!listingId) continue;
+    const propertyId = listingNameToPropertyId[incoming.listing_name];
+    if (!propertyId) continue;
 
-    for (const ex of existing ?? []) {
-      if (ex.listing_id !== listingId) continue;
+    for (const ex of existing) {
+      if (ignore.has(ex.id)) continue;
+      if (listingToProperty.get(ex.listing_id) !== propertyId) continue;
       if (ex.confirmation_code === incoming.confirmation_code) continue;
+      // Si el otro código también viene en el archivo, el conflicto ya se ve como within_file
+      if (incomingCodes.has(ex.confirmation_code)) continue;
       if ((ex.status as string | null)?.toLowerCase().includes('cancel')) continue;
       if (!ex.start_date || !ex.end_date) continue;
 
@@ -660,7 +1027,7 @@ export const detectDbConflicts = async (
         conflicts.push({
           id: `db-${incoming.confirmation_code}-${ex.confirmation_code}`,
           type: 'with_db',
-          listingName: listingIdToName[listingId] ?? incoming.listing_name,
+          listingName: ex.listings?.external_name ?? incoming.listing_name,
           incoming,
           opponent: {
             confirmation_code: ex.confirmation_code,
@@ -678,6 +1045,88 @@ export const detectDbConflicts = async (
   return { data: conflicts, error: null };
 };
 
+/** Código con forma de Airbnb (HM + 8 caracteres). */
+export const isAirbnbStyleCode = (code: string | null | undefined): boolean =>
+  /^HM[A-Z0-9]{8}$/.test(String(code ?? '').toUpperCase());
+
+/**
+ * Posibles duplicados con OTRO código: misma propiedad y mismas fechas (o
+ * fechas que se cruzan con el mismo huésped). Es el origen de los duplicados
+ * silenciosos «Sin verificar»: reservas creadas a mano (MANUAL-…, DIR-…,
+ * código aleatorio o mal escrito) que luego llegaban de Airbnb con su código
+ * real y se insertaban como una reserva nueva.
+ */
+export const detectSimilarDbBookings = async (
+  bookings: ParsedBooking[],
+  listingNameToPropertyId: Record<string, string>,
+): Promise<ServiceResult<DuplicateEntry[]>> => {
+  if (isDemoMode()) return { data: [], error: null };
+  const propertyIds = [...new Set(Object.values(listingNameToPropertyId).filter(Boolean))];
+  const res = await fetchBookingsForProperties(propertyIds);
+  if (res.error || !res.data) return { data: null, error: res.error ?? 'Error' };
+  const { rows: existing, listingToProperty } = res.data;
+
+  const dbCodes = new Set(existing.map(e => e.confirmation_code));
+  const incomingCodes = new Set(bookings.map(b => b.confirmation_code));
+  const used = new Set<string>();
+  const out: DuplicateEntry[] = [];
+
+  for (const b of bookings) {
+    if (!b.start_date || !b.end_date || dbCodes.has(b.confirmation_code)) continue;
+    const propertyId = listingNameToPropertyId[b.listing_name];
+    if (!propertyId) continue;
+
+    const candidates = existing.filter(ex =>
+      !used.has(ex.id) &&
+      !incomingCodes.has(ex.confirmation_code) &&
+      listingToProperty.get(ex.listing_id) === propertyId &&
+      !(ex.status ?? '').toLowerCase().includes('cancel') &&
+      (
+        (ex.start_date === b.start_date && ex.end_date === b.end_date) ||
+        (datesOverlap(ex.start_date, ex.end_date, b.start_date, b.end_date) && guestNamesLookAlike(ex.guest_name, b.guest_name))
+      ),
+    );
+    if (candidates.length === 0) continue;
+    // Preferir: mismas fechas exactas + mismo huésped
+    const score = (ex: PropertyBookingRow) =>
+      (ex.start_date === b.start_date && ex.end_date === b.end_date ? 2 : 0) +
+      (guestNamesLookAlike(ex.guest_name, b.guest_name) ? 1 : 0);
+    const best = [...candidates].sort((x, y) => score(y) - score(x))[0];
+    used.add(best.id);
+
+    const differingFields: string[] = [];
+    if ((b.guest_name ?? '') !== (best.guest_name ?? '')) differingFields.push('guest_name');
+    if (b.start_date !== best.start_date) differingFields.push('start_date');
+    if (b.end_date !== best.end_date) differingFields.push('end_date');
+    if (b.num_nights !== Number(best.num_nights ?? 0)) differingFields.push('num_nights');
+    if (Math.abs(b.revenue - Number(best.total_revenue ?? 0)) >= 1) differingFields.push('revenue');
+    if ((b.status ?? '') !== (best.status ?? '')) differingFields.push('status');
+
+    out.push({
+      id: `sim-${b.confirmation_code}-${best.id}`,
+      confirmation_code: b.confirmation_code,
+      type: 'similar_db',
+      incoming: b,
+      existing: {
+        id: best.id,
+        confirmation_code: best.confirmation_code,
+        status: best.status ?? '',
+        guest_name: best.guest_name,
+        start_date: best.start_date,
+        end_date: best.end_date,
+        num_nights: Number(best.num_nights ?? 0),
+        listing_name: best.listings?.external_name ?? '',
+        revenue: Number(best.total_revenue ?? 0),
+        has_payout: !!(best.payout_date || best.payout_bank_account_id),
+        has_notes: !!best.notes,
+        source: 'db',
+      },
+      differingFields,
+    });
+  }
+  return { data: out, error: null };
+};
+
 /**
  * Fetches existing DB rows for any confirmation_code in the incoming list.
  * Returns one DuplicateEntry per code that already exists in the DB.
@@ -688,15 +1137,16 @@ export const detectDbDuplicates = async (
   const codes = [...new Set(bookings.map(b => b.confirmation_code).filter(Boolean))];
   if (codes.length === 0) return { data: [], error: null };
 
-  const { data, error } = await supabase
-    .from('bookings')
-    .select('confirmation_code, status, guest_name, start_date, end_date, num_nights, total_revenue, payout_date, payout_bank_account_id, notes, listings(external_name)')
-    .in('confirmation_code', codes);
-  if (error) return { data: null, error: error.message };
-
   const dbMap = new Map<string, Record<string, unknown>>();
-  for (const row of (data ?? []) as Record<string, unknown>[]) {
-    dbMap.set(row.confirmation_code as string, row);
+  for (const part of chunk(codes)) {
+    const { data, error } = await supabase
+      .from('bookings')
+      .select('id, confirmation_code, status, guest_name, start_date, end_date, num_nights, total_revenue, payout_date, payout_bank_account_id, notes, listings(external_name)')
+      .in('confirmation_code', part);
+    if (error) return { data: null, error: error.message };
+    for (const row of (data ?? []) as Record<string, unknown>[]) {
+      dbMap.set(row.confirmation_code as string, row);
+    }
   }
 
   const duplicates: DuplicateEntry[] = [];
@@ -711,7 +1161,7 @@ export const detectDbDuplicates = async (
     if ((b.start_date ?? '') !== String(row.start_date ?? '')) differingFields.push('start_date');
     if ((b.end_date ?? '') !== String(row.end_date ?? '')) differingFields.push('end_date');
     if (b.num_nights !== Number(row.num_nights ?? 0)) differingFields.push('num_nights');
-    if (b.revenue !== dbRevenue) differingFields.push('revenue');
+    if (Math.abs(b.revenue - dbRevenue) >= 1) differingFields.push('revenue');
 
     const listingRow = row.listings as { external_name?: string } | null | undefined;
 
@@ -721,6 +1171,7 @@ export const detectDbDuplicates = async (
       type: 'with_db',
       incoming: b,
       existing: {
+        id: String(row.id ?? ''),
         confirmation_code: b.confirmation_code,
         status: String(row.status ?? ''),
         guest_name: (row.guest_name as string | null) ?? null,

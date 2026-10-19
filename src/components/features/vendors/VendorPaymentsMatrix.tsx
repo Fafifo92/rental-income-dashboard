@@ -1,7 +1,12 @@
 import type { SharedBillRow } from '@/types/database';
 import type { Vendor } from '@/services/vendors';
 import { formatCurrency } from '@/lib/utils';
-import { ymLabel } from './vendorTypes';
+import { ymLabel, kindIcon } from './vendorTypes';
+
+export interface VendorRef {
+  property: string;
+  code: string;
+}
 
 interface Props {
   vendors: Vendor[];
@@ -10,11 +15,15 @@ interface Props {
   billByVendorMonth: Map<string, SharedBillRow>;
   onDeleteBill: (bill: SharedBillRow) => void;
   onPay: (vendor: Vendor, ym: string, estimated: number) => void;
+  /** Referencias de pago por propiedad (servicios públicos). */
+  refsByVendor?: Map<string, VendorRef[]>;
 }
 
 export default function VendorPaymentsMatrix({
-  vendors, months, propsCountByVendor, billByVendorMonth, onDeleteBill, onPay,
+  vendors, months, propsCountByVendor, billByVendorMonth, onDeleteBill, onPay, refsByVendor,
 }: Props) {
+  // Servicios públicos primero: son los que se pagan todos los meses por propiedad.
+  const ordered = [...vendors].sort((a, b) => Number(b.kind === 'utility') - Number(a.kind === 'utility'));
   return (
     <section className="mt-6 bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
       <header className="px-5 py-3 border-b border-slate-100 flex items-center justify-between">
@@ -34,13 +43,25 @@ export default function VendorPaymentsMatrix({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
-            {vendors.map(v => {
+            {ordered.map(v => {
               const props = propsCountByVendor.get(v.id) ?? 0;
+              const refs = refsByVendor?.get(v.id) ?? [];
               return (
                 <tr key={v.id} className="hover:bg-slate-50/50">
                   <td className="px-4 py-2 sticky left-0 bg-white">
-                    <div className="font-medium text-slate-800 text-sm truncate max-w-[200px]" title={v.name}>{v.name}</div>
+                    <div className="font-medium text-slate-800 text-sm truncate max-w-[220px]" title={v.name}>
+                      <span className="mr-1">{kindIcon(v.kind)}</span>{v.name}
+                    </div>
                     <div className="text-[10px] text-slate-500">{props} prop · {v.default_amount != null ? formatCurrency(Number(v.default_amount)) : '—'}</div>
+                    {refs.length > 0 && (
+                      <div className="mt-0.5 space-y-0.5">
+                        {refs.map(r => (
+                          <div key={`${r.property}-${r.code}`} className="text-[10px] text-slate-500 truncate max-w-[220px]" title={`${r.property}: ${r.code}`}>
+                            <span className="text-slate-400">{r.property}:</span> <span className="font-mono text-slate-700">{r.code}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </td>
                   {months.map(ym => {
                     const bill = billByVendorMonth.get(`${v.id}::${ym}`);

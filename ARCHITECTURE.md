@@ -71,7 +71,8 @@ La vista "Depósitos de huéspedes" en `BankAccountsClient` es un **ledger virtu
 ### `vendor_properties`
 - `vendor_id`: UUID (FK to vendors)
 - `property_id`: UUID (FK to properties)
-- Propiedades cubiertas por el vendor. Para bolsas con `vendor_id`, esta tabla define el alcance de consumo.
+- `reference_code`: Text nullable — n° de contrato / referencia de pago del servicio para esa propiedad (migration_059). Se muestra en la tarjeta de la propiedad y en la matriz de pagos de /vendors.
+- Propiedades cubiertas por el vendor. Los servicios públicos (`vendors.kind = 'utility'`: una fila por empresa — luz, agua, gas, internet) se configuran aquí. Para bolsas con `vendor_id`, esta tabla define el alcance de consumo.
 
 ### `credit_pools` — Bolsas de créditos prepagadas
 - `id`: UUID
@@ -107,13 +108,35 @@ La vista "Depósitos de huéspedes" en `BankAccountsClient` es un **ledger virtu
 
 > **RLS**: todas las tablas de bolsas usan `owner_id = auth.uid()` o un `EXISTS` join hasta llegar al `owner_id`.
 
-## 3. Data Flow (ETL)
-1. **Extraction:** Browser-side CSV parsing using `PapaParse`.
-2. **Transformation:**
-   - Date normalization (ISO-8601).
-   - Currency sanitization (Regex to remove symbols/commas).
-   - Deduplication based on `confirmation_code`.
-3. **Loading:** Bulk upsert to Supabase with RLS validation.
+## 3. Data Flow (ETL) — importador Airbnb (`src/services/etl.ts`)
+
+El importador detecta la plantilla por los encabezados (CSV o XLSX; el XLSX puede traer filas de totales encima del encabezado real):
+
+| Plantilla | Cómo se exporta | Filas |
+|---|---|---|
+| **Reservaciones** (antigua) | Airbnb → Reservaciones → Exportar | Una por reserva: Estado, adultos/niños, fechas, Ingresos |
+| **Historial de transacciones** (nueva, 2026) | Airbnb → Ganancias → Historial de transacciones → Exportar CSV | Intercaladas: `Payout` seguido de sus líneas (`Reservación`, `Pago de la resolución`, `Ajuste de la resolución`, `Varios tipos de crédito`) |
+
+### Mapeo del historial de transacciones
+| Columna Airbnb | Destino |
+|---|---|
+| Código de confirmación | `bookings.confirmation_code` (normalizado: sin espacios, mayúsculas) |
+| Fecha de inicio / finalización / Noches / Huésped / Anuncio | fechas, `num_nights`, `guest_name`, listing |
+| Fecha de la reservación | `booked_at` |
+| Σ Monto de las filas `Reservación` + `Ajuste` | `total_revenue` = `gross_revenue` (neto al anfitrión, igual que «Ingresos» del formato antiguo) |
+| Ingresos brutos, Tarifa por servicio, Tarifa de limpieza, Tarifa por mascotas, Impuestos | `raw_data.airbnb` (detalle visible en la reserva); impuestos → `taxes_withheld` |
+| Payout: Llega en esta fecha + cuenta («Savings 7840») | un `booking_payments` por payout ya llegado, en la cuenta vinculada por los 4 dígitos; resumen en `net_payout`, `payout_date`, `payout_bank_account_id` |
+| Payout en USD | pago por el equivalente COP + TRM implícita en `exchange_rate` y en la nota del pago |
+| Pago de la resolución | `booking_adjustments` (`damage_charge` = cobro al huésped, `platform_refund` = AirCover) |
+| Varios tipos de crédito | no se importa (no tiene reserva) |
+
+**No trae** Estado (se deriva: neto < 1 → Cancelada, check-out ≤ hoy → Completada, check-in ≤ hoy → En curso), adultos/niños (se pueden escribir en la vista previa) ni reservas futuras sin pagar (Airbnb las lista al pagarlas, 24 h tras el check-in).
+
+### Idempotencia y duplicados
+- Cada línea de payout se guarda en `raw_data.airbnb.lines` con una clave estable (`tipo|código|fecha|monto|cuenta|#n`). Reimportar o importar un archivo que se solapa suma sólo las líneas nuevas: estadías largas pagadas en varios payouts y payouts divididos entre dos cuentas quedan en una sola reserva.
+- Si la reserva ya tenía un pago registrado a mano, el importador no crea pagos (no duplica el ingreso en la cuenta).
+- Fechas: se detecta día/mes vs mes/día con los valores no ambiguos del archivo (antes `d/M/yyyy` se probaba siempre primero).
+- **Posibles duplicados con otro código**: misma propiedad + mismas fechas (o fechas cruzadas con el mismo huésped) contra reservas de *cualquier* anuncio de la propiedad. Se ofrece vincular (la reserva existente adopta el código de Airbnb y conserva aseo/pagos/notas), crear nueva u omitir. Los duplicados ya existentes se fusionan en Problemas de datos → Reservas solapadas (`rpc_merge_bookings`, `supabase/migration_059_import_v2_utilities_merge.sql`).
 
 ## 4. Security Strategy
 - **Auth:** Supabase Auth (JWT).

@@ -539,6 +539,8 @@ export type VendorPropertyRow = {
   property_id: string;
   share_percent: number | null;
   fixed_amount: number | null;
+  /** N° de contrato / referencia de pago del servicio para esta propiedad (migration_059). */
+  reference_code?: string | null;
   created_at: string;
 };
 

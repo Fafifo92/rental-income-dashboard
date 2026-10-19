@@ -27,6 +27,8 @@ export interface BookingExportRow {
   channel_fees: number | null;
   /** Net of adjustments (damages, extras, discounts). null = not included */
   net_adjustment: number | null;
+  /** Cuenta bancaria donde llegó el payout (nombre). undefined = no se exporta la columna. */
+  payout_account?: string | null;
 }
 
 const isCancelledRow = (b: { status: string }) => b.status.toLowerCase().includes('cancel');
@@ -650,9 +652,11 @@ export function exportAseoToPdf(rows: AseoExportRow[], periodLabel: string) {
 // ─── Bookings Standalone Export ───────────────────────────────────────────────
 
 export function exportBookingsToCsv(rows: BookingExportRow[], title: string) {
+  const withAccount = rows.some(b => b.payout_account !== undefined);
   const header = toCsvRow([
     'Código', 'Canal', 'Estado', 'Propiedad', 'Huéspedes',
     'Check in', 'Check out', 'Noches', 'Ingresos', 'Neto',
+    ...(withAccount ? ['Cuenta'] : []),
   ]);
   const dataRows = rows.map(b => toCsvRow([
     b.confirmation_code,
@@ -665,6 +669,7 @@ export function exportBookingsToCsv(rows: BookingExportRow[], title: string) {
     b.nights,
     b.revenue,
     b.net_payout ?? '',
+    ...(withAccount ? [b.payout_account ?? ''] : []),
   ]));
   const active  = rows.filter(b => !isCancelledRow(b));
   const withNet = active.filter(b => b.net_payout != null);
@@ -678,9 +683,11 @@ export function exportBookingsToCsv(rows: BookingExportRow[], title: string) {
 }
 
 export function exportBookingsToExcel(rows: BookingExportRow[], title: string) {
+  const withAccount = rows.some(b => b.payout_account !== undefined);
   const headerRow = [
     'Código', 'Canal', 'Estado', 'Propiedad', 'Huéspedes',
     'Check in', 'Check out', 'Noches', 'Ingresos (COP)', 'Neto (COP)',
+    ...(withAccount ? ['Cuenta'] : []),
   ];
   const dataRows: (string | number | null)[][] = rows.map(b => [
     b.confirmation_code,
@@ -693,6 +700,7 @@ export function exportBookingsToExcel(rows: BookingExportRow[], title: string) {
     b.nights,
     b.revenue,
     b.net_payout ?? null,
+    ...(withAccount ? [b.payout_account ?? ''] : []),
   ]);
   // Totales solo de reservas activas — las canceladas no aportan ingresos ni noches
   const active       = rows.filter(b => !isCancelledRow(b));

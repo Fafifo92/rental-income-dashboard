@@ -17,13 +17,14 @@ interface Props {
   toggleProp: (propertyId: string) => void;
   setPropShare: (propertyId: string, raw: string) => void;
   setPropFixed: (propertyId: string, raw: string) => void;
+  setPropRef: (propertyId: string, raw: string) => void;
   onSave: () => void;
   onClose: () => void;
 }
 
 export default function VendorFormModal({
   editing, form, setForm, err, saving,
-  properties, toggleProp, setPropShare, setPropFixed,
+  properties, toggleProp, setPropShare, setPropFixed, setPropRef,
   onSave, onClose,
 }: Props) {
   return (
@@ -182,6 +183,8 @@ export default function VendorFormModal({
             toggleProp={toggleProp}
             setPropShare={setPropShare}
             setPropFixed={setPropFixed}
+            setPropRef={setPropRef}
+            isUtility={form.kind === 'utility'}
           />
         </div>
 
@@ -202,13 +205,15 @@ export default function VendorFormModal({
 
 // ── Properties assignment section inside form ───────────────────────────────
 function PropsSectionInForm({
-  properties, props, toggleProp, setPropShare, setPropFixed,
+  properties, props, toggleProp, setPropShare, setPropFixed, setPropRef, isUtility,
 }: {
   properties: PropertyRow[];
   props: PropShare[];
   toggleProp: (propertyId: string) => void;
   setPropShare: (propertyId: string, raw: string) => void;
   setPropFixed: (propertyId: string, raw: string) => void;
+  setPropRef: (propertyId: string, raw: string) => void;
+  isUtility: boolean;
 }) {
   return (
     <div className="pt-3 border-t border-slate-100">
@@ -255,6 +260,18 @@ function PropsSectionInForm({
                         onChange={e => setPropShare(p.id, e.target.value)}
                         placeholder="auto"
                         className="w-full px-2 py-1 text-xs border border-slate-200 rounded focus:ring-1 focus:ring-blue-400 outline-none text-right"
+                      />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                        {isUtility ? 'N° de contrato / referencia de pago' : 'Referencia / n° de cliente (opcional)'}
+                      </label>
+                      <input
+                        type="text"
+                        value={sel.referenceCode}
+                        onChange={e => setPropRef(p.id, e.target.value)}
+                        placeholder={isUtility ? 'Ej: NIC 1234567 · cuenta contrato' : '—'}
+                        className="w-full px-2 py-1 text-xs border border-slate-200 rounded focus:ring-1 focus:ring-blue-400 outline-none font-mono"
                       />
                     </div>
                   </div>

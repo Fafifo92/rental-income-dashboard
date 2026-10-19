@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import {
   computeFinancials, resolvePeriodRange,
   type Period, type FinancialKPIs, type MonthlyPnL, type PayoutBreakdown, type ChartGranularity, type ChannelBreakdownRow,
+  type PayoutAnalysisInput,
 } from '@/services/financial';
 import { listTransactions, type FinancialTransaction } from '@/services/transactions';
 import type { AuthStatus } from '@/lib/useAuth';
@@ -24,6 +25,7 @@ export function useDashboardData({ period, authStatus, propertyIds, customRange 
   const [exportMonthlyByBookings, setExportMonthlyByBookings] = useState<MonthlyPnL[]>([]);
   const [channelBreakdown, setChannelBreakdown] = useState<ChannelBreakdownRow[]>([]);
   const [payoutBreakdown, setPayoutBreakdown] = useState<PayoutBreakdown | null>(null);
+  const [payoutAnalysis, setPayoutAnalysis] = useState<PayoutAnalysisInput | null>(null);
   const [granularity, setGranularity] = useState<ChartGranularity>('week');
   const [transactions, setTransactions] = useState<FinancialTransaction[]>([]);
   const [loading, setLoading] = useState(true);
@@ -43,6 +45,7 @@ export function useDashboardData({ period, authStatus, propertyIds, customRange 
       setExportMonthlyByBookings(result.exportMonthlyByBookings);
       setChannelBreakdown(result.channelBreakdown);
       setPayoutBreakdown(result.payoutBreakdown);
+      setPayoutAnalysis(result.payoutAnalysis);
       setGranularity(result.granularity);
       setLoading(false);
     }).catch(() => { if (!cancelled) setLoading(false); });
@@ -58,5 +61,5 @@ export function useDashboardData({ period, authStatus, propertyIds, customRange 
     return () => { cancelled = true; };
   }, [period, authStatus, propertyIds, customRange]);
 
-  return { kpis, monthlyPnL, exportMonthly, exportMonthlyByBookings, channelBreakdown, payoutBreakdown, granularity, transactions, loading, txLoading };
+  return { kpis, monthlyPnL, exportMonthly, exportMonthlyByBookings, channelBreakdown, payoutBreakdown, payoutAnalysis, granularity, transactions, loading, txLoading };
 }

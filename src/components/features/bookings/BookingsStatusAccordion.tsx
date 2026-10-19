@@ -35,9 +35,12 @@ interface Props {
   columns: ColumnDef<DisplayBooking, any>[];
   loading: boolean;
   onAddBooking: () => void;
+  /** Marca como completadas (check-in + check-out) las reservas «Sin verificar». */
+  onCompleteUnverified?: (ids: string[]) => Promise<void>;
 }
 
-export default function BookingsStatusAccordion({ bookings, columns, loading, onAddBooking }: Props) {
+export default function BookingsStatusAccordion({ bookings, columns, loading, onAddBooking, onCompleteUnverified }: Props) {
+  const [completing, setCompleting] = useState(false);
   const [openSections, setOpenSections] = useState<Record<DerivedBookingStatus, boolean>>(DEFAULT_OPEN);
   const [sectionOrder, setSectionOrder] = useState<DerivedBookingStatus[]>(INITIAL_ORDER);
   const [dragOverStatus, setDragOverStatus] = useState<DerivedBookingStatus | null>(null);
@@ -182,6 +185,30 @@ export default function BookingsStatusAccordion({ bookings, columns, loading, on
                   transition={{ duration: 0.2, ease: 'easeInOut' }}
                   style={{ overflow: 'hidden' }}
                 >
+                  {status === 'past_unverified' && items.length > 0 && (
+                    <div className="border-t bg-amber-50/60 px-4 py-3 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4 text-xs text-amber-800">
+                      <p className="flex-1">
+                        Ya pasó el check-out pero nadie lo marcó. Si alguna está repetida (misma propiedad y fechas
+                        que otra con código de Airbnb), fusiónala en{' '}
+                        <a href="/data-issues" className="font-semibold underline">Problemas de datos → Reservas solapadas</a>
+                        {' '}antes de completarla.
+                      </p>
+                      {onCompleteUnverified && (
+                        <button
+                          disabled={completing}
+                          onClick={async () => {
+                            if (!confirm(`¿Marcar las ${items.length} reservas «Sin verificar» como completadas (check-in y check-out hechos)?`)) return;
+                            setCompleting(true);
+                            await onCompleteUnverified(items.map(b => b.id));
+                            setCompleting(false);
+                          }}
+                          className="shrink-0 px-3 py-1.5 font-semibold rounded-lg bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-50"
+                        >
+                          {completing ? 'Marcando…' : `Marcar ${items.length} como completadas`}
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <div className="border-t">
                     <DataTable<DisplayBooking>
                       columns={columns}

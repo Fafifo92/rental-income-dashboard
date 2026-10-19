@@ -156,7 +156,7 @@ export default function DashboardClient() {
     authStatus, withProperties: true, withBankAccounts: true,
   });
 
-  const { kpis, monthlyPnL, exportMonthly, exportMonthlyByBookings, channelBreakdown, payoutBreakdown, granularity, transactions, loading, txLoading } =
+  const { kpis, monthlyPnL, exportMonthly, exportMonthlyByBookings, channelBreakdown, payoutBreakdown, payoutAnalysis, granularity, transactions, loading, txLoading } =
     useDashboardData({ period, authStatus, propertyIds, customRange });
 
   const handleCalendarBookingClick = useCallback(async (bookingId: string) => {
@@ -242,7 +242,7 @@ export default function DashboardClient() {
         </div>
 
         {activeTab === 'ingresos-egresos' && kpis && payoutBreakdown ? (
-          <IncomeExpenseTab payout={payoutBreakdown} kpis={kpis} granularity={granularity} transactions={transactions} txLoading={txLoading} />
+          <IncomeExpenseTab payout={payoutBreakdown} kpis={kpis} granularity={granularity} transactions={transactions} txLoading={txLoading} analysis={payoutAnalysis} />
         ) : activeTab === 'hoy' ? (
           <TodayCheckInOutWidget propertyIds={propertyIds} />
         ) : activeTab === 'pendientes' ? (

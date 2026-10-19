@@ -794,6 +794,60 @@ export const deleteBookingCascade = async (bookingId: string): Promise<ServiceRe
   };
 };
 
+export interface MergeBookingsResult {
+  cleanings: number;
+  expenses: number;
+  payments: number;
+  adjustments: number;
+  deposit_applications: number;
+  pool_consumptions: number;
+  inventory_movements: number;
+}
+
+/**
+ * Fusiona una reserva duplicada (`dropId`) en la que se conserva (`keepId`):
+ * mueve aseos, gastos, pagos, ajustes, depósitos y consumos de bolsas, completa
+ * los campos vacíos y borra la duplicada. Requiere migration_059.
+ */
+export const mergeBookings = async (
+  keepId: string,
+  dropId: string,
+): Promise<ServiceResult<MergeBookingsResult>> => {
+  if (demoBlockWrite('fusionar reservas')) return demoWriteBlockedResult<MergeBookingsResult>();
+  const { data, error } = await (supabase.rpc as unknown as (
+    fn: string,
+    params: Record<string, unknown>,
+  ) => Promise<{ data: MergeBookingsResult | null; error: { message: string } | null }>)(
+    'rpc_merge_bookings',
+    { p_keep: keepId, p_drop: dropId },
+  );
+  if (error) {
+    const hint = /rpc_merge_bookings/.test(error.message)
+      ? ' — aplica supabase/migration_059_import_v2_utilities_merge.sql'
+      : '';
+    return { data: null, error: error.message + hint };
+  }
+  return { data: data as MergeBookingsResult, error: null };
+};
+
+/**
+ * Reservas pasadas (check-out < hoy) que quedaron sin check-out marcado —
+ * el estado «Sin verificar». Las marca como completadas (check-in y check-out).
+ */
+export const markPastBookingsCompleted = async (
+  bookingIds: string[],
+): Promise<ServiceResult<number>> => {
+  if (demoBlockWrite('marcar reservas como completadas')) return demoWriteBlockedResult<number>();
+  if (bookingIds.length === 0) return { data: 0, error: null };
+  const { data, error } = await supabase
+    .from('bookings')
+    .update({ checkin_done: true, checkout_done: true })
+    .in('id', bookingIds)
+    .select('id');
+  if (error) return { data: null, error: error.message };
+  return { data: data?.length ?? 0, error: null };
+};
+
 /** Asigna una cuenta de payout a un booking. Si no había payout_date, queda igual sin fecha (eso queda como issue C). */
 export const assignBookingPayoutAccount = async (
   bookingId: string,

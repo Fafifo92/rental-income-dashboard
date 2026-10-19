@@ -1,6 +1,18 @@
 'use client';
+import { useState } from 'react';
 import { motion } from 'framer-motion';
+import type { VendorKind } from '@/types/database';
+import { kindIcon } from '../vendors/vendorTypes';
 import { CATEGORY_COLORS, resolveColor, type Property, type PropertyGroupRow, type PropertyTagRow } from './propertyTypes';
+
+/** Servicio (público u otro proveedor) asignado a la propiedad con su referencia de pago. */
+export interface PropertyUtilityRef {
+  vendorId: string;
+  vendorName: string;
+  kind: VendorKind;
+  code: string | null;
+  dayOfMonth: number | null;
+}
 
 interface Props {
   property: Property;
@@ -8,11 +20,23 @@ interface Props {
   isDemo: boolean;
   group?: PropertyGroupRow;
   tags?: PropertyTagRow[];
+  utilities?: PropertyUtilityRef[];
   onEdit?: () => void;
 }
 
-export default function PropertyCard({ property, index, isDemo, group, tags, onEdit }: Props) {
+export default function PropertyCard({ property, index, isDemo, group, tags, utilities = [], onEdit }: Props) {
   const colorClass = CATEGORY_COLORS[index % CATEGORY_COLORS.length];
+  const [copied, setCopied] = useState<string | null>(null);
+
+  const copy = async (key: string, code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(key);
+      setTimeout(() => setCopied(c => (c === key ? null : c)), 1500);
+    } catch {
+      // portapapeles no disponible: no hacemos nada
+    }
+  };
 
   return (
     <motion.div
@@ -67,6 +91,40 @@ export default function PropertyCard({ property, index, isDemo, group, tags, onE
             </span>
           )}
         </div>
+
+        {/* Servicios públicos y referencias de pago */}
+        {utilities.length > 0 && (
+          <div className="mt-4 rounded-xl border border-slate-100 bg-slate-50/60 px-3 py-2">
+            <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-400 mb-1">Servicios · referencia de pago</p>
+            <ul className="space-y-1">
+              {utilities.map(u => {
+                const key = `${u.vendorId}-${u.code ?? ''}`;
+                return (
+                  <li key={key} className="flex items-center gap-2 text-xs min-w-0">
+                    <span className="shrink-0" aria-hidden>{kindIcon(u.kind)}</span>
+                    <span className="text-slate-600 truncate" title={u.vendorName}>{u.vendorName}</span>
+                    {u.dayOfMonth != null && (
+                      <span className="shrink-0 text-[10px] text-slate-400" title="Día de pago">día {u.dayOfMonth}</span>
+                    )}
+                    <span className="flex-1" />
+                    {u.code ? (
+                      <button
+                        type="button"
+                        onClick={() => copy(key, u.code!)}
+                        title="Copiar referencia"
+                        className="shrink-0 max-w-[55%] truncate font-mono text-slate-800 bg-white border border-slate-200 rounded px-1.5 py-0.5 hover:border-blue-300 hover:text-blue-700"
+                      >
+                        {copied === key ? '✓ copiado' : u.code}
+                      </button>
+                    ) : (
+                      <a href="/vendors" className="shrink-0 text-[10px] text-amber-700 hover:underline">sin referencia</a>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
 
         <div className="mt-4 pt-4 border-t border-slate-100 grid grid-cols-4 gap-2">
           {!isDemo && (

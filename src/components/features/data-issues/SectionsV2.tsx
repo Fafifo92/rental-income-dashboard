@@ -15,6 +15,7 @@ import type { BankAccountRow } from '@/types/database';
 import {
   cancelBooking,
   deleteBookingCascade,
+  mergeBookings,
   assignBookingPayoutAccount,
   clearBookingPayout,
   setBookingPayoutDate,
@@ -147,6 +148,32 @@ export function SectionOverlaps({
     await onReload();
   };
 
+  const doMerge = async (keep: OverlapPair['a'], drop: OverlapPair['a']) => {
+    const k = keep.confirmation_code ?? keep.id.slice(0, 8);
+    const d = drop.confirmation_code ?? drop.id.slice(0, 8);
+    if (!confirm(
+      `Fusionar ${d} dentro de ${k}:
+
+` +
+      `• Se conserva ${k} (su código, fechas e ingreso).
+` +
+      `• Aseos hechos/pagados, gastos, ajustes, depósito y consumos de bolsa de ${d} pasan a ${k}.
+` +
+      `• Los pagos de ${d} sólo se mueven si ${k} no tiene pagos (para no contar el ingreso dos veces).
+` +
+      `• ${d} se borra.
+
+¿Confirmar?`,
+    )) return;
+    setWorkingId(keep.id);
+    const res = await mergeBookings(keep.id, drop.id);
+    setWorkingId(null);
+    if (res.error) { toast.error(res.error); return; }
+    const r = res.data!;
+    toast.success(`Fusionada en ${k}: ${r.cleanings} aseo(s), ${r.expenses} gasto(s), ${r.payments} pago(s), ${r.adjustments} ajuste(s) movidos.`);
+    await onReload();
+  };
+
   const doIgnore = async (key: string) => {
     const note = prompt('Nota opcional (por qué no es un duplicado):') ?? undefined;
     const res = await ignoreDataIssue('overlap_booking', key, note);
@@ -165,7 +192,8 @@ export function SectionOverlaps({
         <p className="text-xs text-slate-500 mt-1 max-w-2xl">
           Dos o más reservas activas que comparten una misma propiedad en fechas
           que se cruzan. Suelen ser duplicados de canal (la misma reserva
-          importada dos veces). Si es un duplicado, cancela o borra una. Si
+          importada dos veces, o creada a mano con otro código). Si es un duplicado,
+          fusiónalas (conserva la del código de Airbnb) o cancela/borra una. Si
           son reservas legítimas (ej. una llegó tarde el día de salida),
           márcalo como &ldquo;no es duplicado&rdquo;.
         </p>
@@ -191,6 +219,14 @@ export function SectionOverlaps({
                     onOpen={onOpenBooking}
                     opening={openingBookingId === b.id}
                   />
+                  <button
+                    onClick={() => doMerge(b, b.id === pair.a.id ? pair.b : pair.a)}
+                    disabled={workingId === b.id}
+                    className="w-full px-2 py-1.5 text-xs font-semibold rounded bg-emerald-100 text-emerald-800 hover:bg-emerald-200 disabled:opacity-50"
+                    title="Conserva esta reserva y le pasa los datos de la otra"
+                  >
+                    Conservar esta y fusionar la otra
+                  </button>
                   <div className="flex gap-2">
                     <button
                       onClick={() => doCancel(b.id)}

@@ -36,7 +36,7 @@ export const listAllVendorProperties = async (): Promise<ServiceResult<VendorPro
  */
 export const setVendorProperties = async (
   vendorId: string,
-  items: { propertyId: string; sharePercent: number | null; fixedAmount?: number | null }[],
+  items: { propertyId: string; sharePercent: number | null; fixedAmount?: number | null; referenceCode?: string | null }[],
 ): Promise<ServiceResult<true>> => {
   if (demoBlockWrite('actualizar propiedades del vendedor')) return demoWriteBlockedResult<true>();
   const { error: delErr } = await supabase
@@ -52,10 +52,25 @@ export const setVendorProperties = async (
     property_id: i.propertyId,
     share_percent: i.sharePercent,
     fixed_amount: i.fixedAmount ?? null,
+    reference_code: i.referenceCode?.trim() || null,
   }));
 
   const { error: insErr } = await supabase.from('vendor_properties').insert(payload);
-  if (insErr) return { data: null, error: insErr.message };
+  if (insErr) {
+    // BD sin migration_059: guardar sin la referencia en vez de perder la asignación.
+    if (/reference_code/.test(insErr.message)) {
+      const legacy = payload.map(x => ({
+        vendor_id: x.vendor_id, property_id: x.property_id,
+        share_percent: x.share_percent, fixed_amount: x.fixed_amount,
+      }));
+      const { error: retryErr } = await supabase.from('vendor_properties').insert(legacy);
+      if (retryErr) return { data: null, error: retryErr.message };
+      return payload.some(x => x.reference_code)
+        ? { data: null, error: 'Propiedades guardadas, pero las referencias de pago requieren aplicar supabase/migration_059_import_v2_utilities_merge.sql.' }
+        : { data: true, error: null };
+    }
+    return { data: null, error: insErr.message };
+  }
   return { data: true, error: null };
 };
 

@@ -12,7 +12,7 @@ import {
 } from '@/services/bookingAdjustments';
 import {
   listCleaningsByBooking, createCleaning, updateCleaning, deleteCleaning,
-  updateBookingOperational, paySingleCleaning, type BookingCleaning,
+  updateBookingOperational, paySingleCleaning, updateCleaningDetails, type BookingCleaning,
 } from '@/services/cleanings';
 import { listVendors, type Vendor } from '@/services/vendors';
 import { consumeCreditsForCheckin, quoteBookingPoolCost, listConsumptionsForPool } from '@/services/creditPools';
@@ -30,8 +30,10 @@ import { InfoRow, Metric } from './bookingDetail/SmallComponents';
 import LinkExistingExpenseModal from './bookingDetail/LinkExistingExpenseModal';
 import AdjustmentFormModal from './bookingDetail/AdjustmentFormModal';
 import CleaningFormModal from './bookingDetail/CleaningFormModal';
+import CleaningEditModal from './bookingDetail/CleaningEditModal';
 import CompleteBookingModal from './bookingDetail/CompleteBookingModal';
 import BookingDamagesSection from './bookingDetail/BookingDamagesSection';
+import AirbnbPayoutDetails from './bookingDetail/AirbnbPayoutDetails';
 
 interface BookingLite {
   id: string;
@@ -59,6 +61,8 @@ interface BookingLite {
   inventory_checked?: boolean;
   operational_notes?: string | null;
   cancelled_at?: string | null;
+  booked_at?: string | null;
+  raw_data?: Record<string, unknown> | null;
 }
 
 interface Props {
@@ -95,6 +99,7 @@ export default function BookingDetailModal({
   const [cleanings, setCleanings] = useState<BookingCleaning[]>([]);
   const [cleaners, setCleaners] = useState<Vendor[]>([]);
   const [showAddCleaning, setShowAddCleaning] = useState(false);
+  const [editingCleaning, setEditingCleaning] = useState<BookingCleaning | null>(null);
   const [cleaningToPay, setCleaningToPay] = useState<BookingCleaning | null>(null);
   const [payingCleaning, setPayingCleaning] = useState(false);
   const [cleaningPayDate, setCleaningPayDate] = useState('');
@@ -411,10 +416,23 @@ export default function BookingDetailModal({
     await load();
   }, [cleaningToPay, cleaningPayAccount, cleaningPayDate, cleaners, property, booking.confirmation_code, load]);
 
-  const removeCleaning = useCallback(async (id: string) => {
-    await deleteCleaning(id);
+  const removeCleaning = useCallback(async (c: BookingCleaning) => {
+    const msg = c.status === 'paid'
+      ? '¿Eliminar este aseo PAGADO? También se borran sus gastos de aseo e insumos.'
+      : '¿Eliminar este aseo?';
+    if (!confirm(msg)) return;
+    await deleteCleaning(c.id);
     await load();
   }, [load]);
+
+  const saveCleaningEdit = useCallback(async (patch: Parameters<typeof updateCleaningDetails>[1]) => {
+    if (!editingCleaning) return;
+    const res = await updateCleaningDetails(editingCleaning, patch);
+    if (res.error) { toast.error(res.error); await load(); return; }
+    toast.success(editingCleaning.status === 'paid' ? 'Aseo y gastos actualizados' : 'Aseo actualizado');
+    setEditingCleaning(null);
+    await load();
+  }, [editingCleaning, load]);
 
   // Marcar reserva como completada: valida operativo + bypass con advertencia
   const [showCompleteModal, setShowCompleteModal] = useState(false);
@@ -513,6 +531,8 @@ export default function BookingDetailModal({
                 No incluye gastos fijos de la propiedad.
               </p>
             </div>
+
+            <AirbnbPayoutDetails rawData={booking.raw_data ?? null} bookedAt={booking.booked_at ?? null} />
 
             {/* Bolsa de créditos */}
             {poolQuote && (poolQuote.pool || poolQuote.actual) && (
@@ -647,6 +667,7 @@ export default function BookingDetailModal({
                               )}
                             </p>
                             {c.done_date && <p className="text-xs text-slate-500">Hecho {formatDateDisplay(c.done_date)}</p>}
+                            {c.notes && <p className="text-xs text-slate-400 truncate" title={c.notes}>{c.notes}</p>}
                           </div>
                           <div className="flex items-center gap-1.5">
                             {c.status === 'paid' && <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 rounded text-xs font-semibold">Pagado</span>}
@@ -662,7 +683,16 @@ export default function BookingDetailModal({
                                 <button onClick={() => setCleaningStatus(c, 'done')} className="text-xs text-blue-700 font-semibold hover:underline">Marcar hecho</button>
                               </>
                             )}
-                            <button onClick={() => removeCleaning(c.id)} className="text-slate-400 hover:text-red-600 text-xs ml-1">✕</button>
+                            {!isCancelledBooking && (
+                              <button
+                                onClick={() => setEditingCleaning(c)}
+                                className="text-xs text-slate-600 font-semibold hover:underline ml-1"
+                                title="Editar tarifa, insumos, persona o notas"
+                              >
+                                Editar
+                              </button>
+                            )}
+                            <button onClick={() => removeCleaning(c)} className="text-slate-400 hover:text-red-600 text-xs ml-1" title="Eliminar aseo">✕</button>
                           </div>
                         </div>
                       );
@@ -1042,6 +1072,18 @@ export default function BookingDetailModal({
               }}
               onClose={() => setShowDamageReport(false)}
               onSaved={async () => { setShowDamageReport(false); await load(); }}
+            />
+          )}
+        </AnimatePresence>
+
+        {/* Edit cleaning modal */}
+        <AnimatePresence>
+          {editingCleaning && (
+            <CleaningEditModal
+              cleaning={editingCleaning}
+              cleaners={cleaners}
+              onClose={() => setEditingCleaning(null)}
+              onSave={saveCleaningEdit}
             />
           )}
         </AnimatePresence>
