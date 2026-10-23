@@ -18,6 +18,7 @@ import {
 import VendorFormModal from './vendors/VendorFormModal';
 import VendorConfirmDeleteModal from './vendors/VendorConfirmDeleteModal';
 import VendorPaymentsMatrix from './vendors/VendorPaymentsMatrix';
+import { selectableProperties } from '@/lib/propertyStatus';
 
 export default function VendorsClient(): JSX.Element {
   const [vendors, setVendors] = useState<Vendor[]>([]);
@@ -364,7 +365,7 @@ export default function VendorsClient(): JSX.Element {
             setForm={setForm}
             err={err}
             saving={saving}
-            properties={properties}
+            properties={selectableProperties(properties, form.props.map(fp => fp.propertyId))}
             toggleProp={toggleProp}
             setPropShare={setPropShare}
             setPropFixed={setPropFixed}

@@ -16,6 +16,7 @@ Built with **Astro (SSR)** for performance and SEO, with **React** for complex i
 - `name`: Text
 - `address`: Text
 - `base_currency`: Text (e.g., 'COP')
+- `archived_at`: Date nullable — primer día en que la propiedad **ya no se administra** (migration_060). No se borra nada: sus reservas y gastos siguen en los informes de sus fechas. Desde esa fecha deja de sumar noches disponibles (ocupación/RevPAR), sale de los formularios de registros nuevos, de los repartos de facturas de servicios, de las alertas operativas y de los calendarios de ocupación posteriores. En /properties aparece al final, en «Ya no se administran», y se puede reactivar.
 
 ### `listings`
 - `id`: UUID

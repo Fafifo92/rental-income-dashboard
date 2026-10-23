@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { isPropertyArchived } from '@/lib/propertyStatus';
 import type {
   PropertyRow,
   PropertyGroupRow,
@@ -276,14 +277,21 @@ export default function PropertyMultiSelectFilter({
             {filtered.length === 0 ? (
               <div className="px-3 py-6 text-center text-xs text-slate-400">Sin resultados</div>
             ) : (
-              filtered.map(p => {
+              filtered.map((p, idx) => {
                 const checked = selected.has(p.id);
                 const g = p.group_id ? groupById.get(p.group_id) : null;
                 const ts = tagsByProperty.get(p.id) ?? [];
+                const archived = isPropertyArchived(p);
+                const firstArchived = archived && (idx === 0 || !isPropertyArchived(filtered[idx - 1]));
                 return (
+                  <div key={p.id}>
+                  {firstArchived && (
+                    <div className="px-3 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400 bg-slate-50 border-b border-slate-100">
+                      Ya no se administran
+                    </div>
+                  )}
                   <label
-                    key={p.id}
-                    className="flex items-start gap-2 px-3 py-2 text-sm hover:bg-slate-50 cursor-pointer border-b border-slate-50 last:border-b-0"
+                    className={`flex items-start gap-2 px-3 py-2 text-sm hover:bg-slate-50 cursor-pointer border-b border-slate-50 last:border-b-0 ${archived ? 'opacity-70' : ''}`}
                   >
                     <input
                       type="checkbox"
@@ -292,7 +300,10 @@ export default function PropertyMultiSelectFilter({
                       className="mt-0.5 w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                     />
                     <span className="flex-1 min-w-0">
-                      <span className="block truncate text-slate-700">{p.name}</span>
+                      <span className="block truncate text-slate-700">
+                        {p.name}
+                        {archived && <span className="ml-1 text-[10px] font-semibold text-slate-400">· archivada</span>}
+                      </span>
                       {(g || ts.length > 0) && (
                         <span className="flex flex-wrap gap-1 mt-0.5">
                           {g && (
@@ -310,6 +321,7 @@ export default function PropertyMultiSelectFilter({
                       )}
                     </span>
                   </label>
+                  </div>
                 );
               })
             )}

@@ -3,6 +3,8 @@ import { useState } from 'react';
 import { motion } from 'framer-motion';
 import type { VendorKind } from '@/types/database';
 import { kindIcon } from '../vendors/vendorTypes';
+import { isPropertyArchived } from '@/lib/propertyStatus';
+import { formatDateDisplay } from '@/lib/dateUtils';
 import { CATEGORY_COLORS, resolveColor, type Property, type PropertyGroupRow, type PropertyTagRow } from './propertyTypes';
 
 /** Servicio (público u otro proveedor) asignado a la propiedad con su referencia de pago. */
@@ -22,10 +24,15 @@ interface Props {
   tags?: PropertyTagRow[];
   utilities?: PropertyUtilityRef[];
   onEdit?: () => void;
+  /** Archivar («ya no se administra»). */
+  onArchive?: () => void;
+  /** Reactivar una propiedad archivada. */
+  onRestore?: () => void;
 }
 
-export default function PropertyCard({ property, index, isDemo, group, tags, utilities = [], onEdit }: Props) {
-  const colorClass = CATEGORY_COLORS[index % CATEGORY_COLORS.length];
+export default function PropertyCard({ property, index, isDemo, group, tags, utilities = [], onEdit, onArchive, onRestore }: Props) {
+  const archived = isPropertyArchived(property);
+  const colorClass = archived ? 'from-slate-300 to-slate-400' : CATEGORY_COLORS[index % CATEGORY_COLORS.length];
   const [copied, setCopied] = useState<string | null>(null);
 
   const copy = async (key: string, code: string) => {
@@ -43,14 +50,27 @@ export default function PropertyCard({ property, index, isDemo, group, tags, uti
       initial={{ opacity: 0, y: 16 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ delay: index * 0.04, duration: 0.3 }}
-      className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm hover:shadow-md transition-shadow"
+      className={`border rounded-2xl overflow-hidden shadow-sm hover:shadow-md transition-shadow ${
+        archived ? 'bg-slate-50 border-slate-200 opacity-80' : 'bg-white border-slate-200'
+      }`}
     >
       <div className={`h-2 bg-gradient-to-r ${colorClass}`} />
 
       <div className="p-6">
         <div className="flex-1 min-w-0">
           <div className="flex items-start gap-2">
-            <h3 className="font-bold text-slate-800 text-lg leading-tight truncate flex-1">{property.name}</h3>
+            <h3 className={`font-bold text-lg leading-tight truncate flex-1 ${archived ? 'text-slate-500' : 'text-slate-800'}`}>{property.name}</h3>
+            {!isDemo && (
+              archived ? (
+                <span className="shrink-0 text-[10px] font-semibold px-2 py-0.5 rounded-full border bg-slate-200 text-slate-600 border-slate-300" title="Ya no se administra">
+                  Archivada
+                </span>
+              ) : (
+                <span className="shrink-0 text-[10px] font-semibold px-2 py-0.5 rounded-full border bg-emerald-50 text-emerald-700 border-emerald-200">
+                  Activa
+                </span>
+              )
+            )}
             {group && (
               <span
                 className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full border"
@@ -67,6 +87,11 @@ export default function PropertyCard({ property, index, isDemo, group, tags, uti
           </div>
           {property.address && (
             <p className="text-slate-500 text-sm mt-1 truncate">{property.address}</p>
+          )}
+          {archived && property.archived_at && (
+            <p className="text-[11px] text-slate-500 mt-1">
+              Ya no se administra desde {formatDateDisplay(property.archived_at)}. Sus datos siguen en los informes.
+            </p>
           )}
           {tags && tags.length > 0 && (
             <div className="flex flex-wrap gap-1 mt-2">
@@ -157,6 +182,24 @@ export default function PropertyCard({ property, index, isDemo, group, tags, uti
             Gastos
           </a>
         </div>
+
+        {!isDemo && (onArchive || onRestore) && (
+          <div className="mt-2 text-right">
+            {archived ? (
+              onRestore && (
+                <button type="button" onClick={onRestore} className="text-[11px] font-semibold text-emerald-700 hover:underline">
+                  ↩ Reactivar propiedad
+                </button>
+              )
+            ) : (
+              onArchive && (
+                <button type="button" onClick={onArchive} className="text-[11px] font-medium text-slate-400 hover:text-slate-700 hover:underline">
+                  Archivar (ya no se administra)
+                </button>
+              )
+            )}
+          </div>
+        )}
       </div>
     </motion.div>
   );

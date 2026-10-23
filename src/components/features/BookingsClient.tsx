@@ -34,6 +34,7 @@ import BookingsFilterBar from './bookings/BookingsFilterBar';
 import BookingFormModal from './bookings/BookingFormModal';
 import BookingsStatusAccordion from './bookings/BookingsStatusAccordion';
 import { markPastBookingsCompleted } from '@/services/dataIssues';
+import { selectableProperties } from '@/lib/propertyStatus';
 
 const BookingDetailModal = lazy(() => import('./BookingDetailModal'));
 
@@ -628,7 +629,7 @@ export default function BookingsClient() {
         formLoading={formLoading}
         formWarning={formWarning}
         authStatus={authStatus}
-        properties={properties}
+        properties={selectableProperties(properties, [form.property_id, editingPropertyId])}
         onChange={handleFormChange}
         onSubmit={handleSubmit}
         onClose={handleCloseFormModal}

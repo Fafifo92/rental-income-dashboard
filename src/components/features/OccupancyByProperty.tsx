@@ -227,8 +227,9 @@ export default function OccupancyByProperty({ granularity, from, to, propertyIds
     setLoading(true);
 
     (async () => {
-      // 1. Properties + their group_id
-      const { data: props } = await listPropertiesSlim(propertyIds);
+      // 1. Properties + their group_id (las archivadas antes del rango no cuentan)
+      const { data: allProps } = await listPropertiesSlim(propertyIds);
+      const props = (allProps ?? []).filter(p => !p.archived_at || p.archived_at > from);
       if (cancelled) return;
       if (!props?.length) {
         setGroups([]); setChartData([]); setTotalProps(0); setLoading(false);

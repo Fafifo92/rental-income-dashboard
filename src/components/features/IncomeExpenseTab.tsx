@@ -22,6 +22,8 @@ import {
 } from 'recharts';
 import {
   buildFilteredIncomeExpense, summarizeExpenseGroups, summarizeIncomeChannels,
+  summarizeExpenseVendors, summarizeVendorKinds, summarizeExpenseCategories,
+  listFilteredExpenses, listFilteredIncome,
   DEFAULT_INCOME_EXPENSE_FILTERS,
   type PayoutBreakdown, type FinancialKPIs, type ChartGranularity, type PayoutAnalysisInput,
   type IncomeExpenseFilters, type ExpenseGroupKey,
@@ -30,6 +32,8 @@ import type { FinancialTransaction } from '@/services/transactions';
 import { EXPENSE_SUBCATEGORY_META } from '@/types/database';
 import { formatCurrency } from '@/lib/utils';
 import FinancialLedger from './FinancialLedger';
+import IncomeExpenseDetailTable from './IncomeExpenseDetailTable';
+import { KINDS } from './vendors/vendorTypes';
 
 // ── Tipos ─────────────────────────────────────────────────────────────────────
 
@@ -44,8 +48,27 @@ interface Props {
 }
 
 type View = 'both' | 'income' | 'expense';
+/** Cómo se apilan las barras en la vista «Solo egresos». */
+type StackBy = 'group' | 'kind' | 'vendor';
 
-const FILTERS_KEY = 'dashboard_income_expense_filters_v1';
+const FILTERS_KEY = 'dashboard_income_expense_filters_v2';
+
+const SERIES_COLORS = ['#f59e0b', '#6366f1', '#0ea5e9', '#22c55e', '#ef4444', '#ec4899', '#14b8a6', '#a855f7', '#78716c', '#94a3b8'];
+
+/** Etiqueta del tipo de proveedor (incluye aseo y «sin proveedor»). */
+const vendorKindLabel = (k: string): string => {
+  if (k === 'none') return 'Sin proveedor';
+  if (k === 'cleaner') return 'Aseo';
+  return KINDS.find(x => x.value === k)?.label ?? k;
+};
+const vendorKindIcon = (k: string): string => {
+  if (k === 'none') return '·';
+  if (k === 'cleaner') return '🧹';
+  return KINDS.find(x => x.value === k)?.icon ?? '📌';
+};
+
+/** Cuántos proveedores / categorías se muestran antes de «ver todos». */
+const COLLAPSED_CHIPS = 12;
 
 const GROUP_COLORS: Record<ExpenseGroupKey, string> = {
   utilities: '#f59e0b',
@@ -80,7 +103,8 @@ const loadFilters = (): IncomeExpenseFilters => {
 };
 
 const filtersAreDefault = (f: IncomeExpenseFilters): boolean =>
-  f.includeBookings && f.includeAdjustments && f.channels === null && f.expenseGroups === null && f.expenseNature === 'all';
+  f.includeBookings && f.includeAdjustments && f.channels === null && f.expenseGroups === null && f.expenseNature === 'all' &&
+  !f.vendorKinds && !f.vendors && !f.categories && !(f.search ?? '').trim();
 
 /**
  * Alterna un valor en una lista "null = todos". Con todo seleccionado, el
@@ -161,6 +185,9 @@ export default function IncomeExpenseTab({
 }: Props) {
   const [filters, setFilters] = useState<IncomeExpenseFilters>(DEFAULT_INCOME_EXPENSE_FILTERS);
   const [view, setView] = useState<View>('both');
+  const [stackBy, setStackBy] = useState<StackBy>('group');
+  const [showAllVendors, setShowAllVendors] = useState(false);
+  const [showAllCategories, setShowAllCategories] = useState(false);
 
   useEffect(() => { setFilters(loadFilters()); }, []);
   useEffect(() => {
@@ -169,15 +196,31 @@ export default function IncomeExpenseTab({
 
   const groupRows = useMemo(() => (analysis ? summarizeExpenseGroups(analysis) : []), [analysis]);
   const channelRows = useMemo(() => (analysis ? summarizeIncomeChannels(analysis) : []), [analysis]);
+  const kindRows = useMemo(() => (analysis ? summarizeVendorKinds(analysis) : []), [analysis]);
+  const vendorRows = useMemo(() => (analysis ? summarizeExpenseVendors(analysis) : []), [analysis]);
+  const categoryRows = useMemo(() => (analysis ? summarizeExpenseCategories(analysis) : []), [analysis]);
   const allGroups = useMemo(() => groupRows.map(r => r.key), [groupRows]);
   const allChannels = useMemo(() => channelRows.map(r => r.key), [channelRows]);
+  const allKinds = useMemo(() => kindRows.map(r => r.key), [kindRows]);
+  const allVendors = useMemo(() => vendorRows.map(r => r.key), [vendorRows]);
+  const allCategories = useMemo(() => categoryRows.map(r => r.key), [categoryRows]);
 
-  // Filtros que apuntan a grupos/canales que no existen en este período se ignoran
-  const effective = useMemo<IncomeExpenseFilters>(() => ({
-    ...filters,
-    channels: filters.channels ? filters.channels.filter(c => allChannels.includes(c)) : null,
-    expenseGroups: filters.expenseGroups ? filters.expenseGroups.filter(g => allGroups.includes(g)) : null,
-  }), [filters, allChannels, allGroups]);
+  // Filtros que apuntan a valores que no existen en este período se ignoran
+  const effective = useMemo<IncomeExpenseFilters>(() => {
+    const keep = <T,>(sel: T[] | null | undefined, all: T[]): T[] | null => {
+      if (!sel) return null;
+      const valid = sel.filter(v => all.includes(v));
+      return valid.length > 0 ? valid : null;
+    };
+    return {
+      ...filters,
+      channels: keep(filters.channels, allChannels),
+      expenseGroups: keep(filters.expenseGroups, allGroups),
+      vendorKinds: keep(filters.vendorKinds, allKinds),
+      vendors: keep(filters.vendors, allVendors),
+      categories: keep(filters.categories, allCategories),
+    };
+  }, [filters, allChannels, allGroups, allKinds, allVendors, allCategories]);
   const isFiltered = !!analysis && !filtersAreDefault(filters);
 
   const filtered = useMemo(
@@ -185,19 +228,39 @@ export default function IncomeExpenseTab({
     [analysis, effective, isFiltered],
   );
 
-  // Egresos apilados por grupo (vista «Solo egresos»)
+  // Egresos apilados (vista «Solo egresos»): por grupo, tipo de proveedor o proveedor
   const stackedGroups = useMemo(() => {
     if (!analysis || view !== 'expense') return null;
-    const groups = effective.expenseGroups ?? allGroups;
-    const base = (filtered?.chart ?? payout).monthlyBreakdown.map(m => ({ month: m.month } as Record<string, number | string>));
-    for (const g of groups) {
-      const r = buildFilteredIncomeExpense(analysis, {
-        ...effective, includeBookings: false, includeAdjustments: false, expenseGroups: [g],
-      });
-      r.chart.monthlyBreakdown.forEach((m, i) => { if (base[i]) base[i][g] = m.expenses; });
+    type Series = { dataKey: string; name: string; color: string; patch: Partial<IncomeExpenseFilters> };
+    let series: Series[];
+    if (stackBy === 'kind') {
+      series = (effective.vendorKinds ?? allKinds).map((k, i) => ({
+        dataKey: `s${i}`, name: vendorKindLabel(k), color: SERIES_COLORS[i % SERIES_COLORS.length], patch: { vendorKinds: [k] },
+      }));
+    } else if (stackBy === 'vendor') {
+      const keys = (effective.vendors ?? vendorRows
+        .filter(v => !effective.vendorKinds || effective.vendorKinds.includes(v.kind))
+        .map(v => v.key)).slice(0, 8);
+      series = keys.map((k, i) => ({
+        dataKey: `s${i}`, name: vendorRows.find(v => v.key === k)?.label ?? k, color: SERIES_COLORS[i % SERIES_COLORS.length], patch: { vendors: [k] },
+      }));
+    } else {
+      series = (effective.expenseGroups ?? allGroups).map((g, i) => ({
+        dataKey: `s${i}`, name: groupLabel(g), color: GROUP_COLORS[g], patch: { expenseGroups: [g] },
+      }));
     }
-    return { data: base, groups };
-  }, [analysis, view, effective, allGroups, filtered, payout]);
+    const base = (filtered?.chart ?? payout).monthlyBreakdown.map(m => ({ month: m.month } as Record<string, number | string>));
+    for (const s of series) {
+      const r = buildFilteredIncomeExpense(analysis, {
+        ...effective, includeBookings: false, includeAdjustments: false, ...s.patch,
+      });
+      r.chart.monthlyBreakdown.forEach((m, i) => { if (base[i]) base[i][s.dataKey] = m.expenses; });
+    }
+    return { data: base, series };
+  }, [analysis, view, stackBy, effective, allGroups, allKinds, vendorRows, filtered, payout]);
+
+  const detailExpenses = useMemo(() => (analysis ? listFilteredExpenses(analysis, effective) : []), [analysis, effective]);
+  const detailIncome = useMemo(() => (analysis ? listFilteredIncome(analysis, effective) : []), [analysis, effective]);
 
   const chartPayout = filtered?.chart ?? payout;
   const periodPayout = filtered?.period ?? payout;
@@ -220,12 +283,22 @@ export default function IncomeExpenseTab({
   const maxChannel = Math.max(1, ...channelRows.map(r => r.total));
   const groupSelected = (g: ExpenseGroupKey) => !effective.expenseGroups || effective.expenseGroups.includes(g);
   const channelSelected = (c: string) => !effective.channels || effective.channels.includes(c);
+  const kindSelected = (k: string) => !effective.vendorKinds || effective.vendorKinds.includes(k);
+  const vendorSelected = (v: string) => !effective.vendors || effective.vendors.includes(v);
+  const categorySelected = (c: string) => !effective.categories || effective.categories.includes(c);
+
+  // Los proveedores visibles se acotan al tipo elegido (p.ej. sólo servicios públicos)
+  const vendorChoices = vendorRows.filter(v => !effective.vendorKinds || effective.vendorKinds.includes(v.kind));
+  const vendorChips = showAllVendors ? vendorChoices : vendorChoices.slice(0, COLLAPSED_CHIPS);
+  const categoryChips = showAllCategories ? categoryRows : categoryRows.slice(0, COLLAPSED_CHIPS);
+  const maxVendor = Math.max(1, ...vendorChoices.map(r => r.total));
 
   const chartData: Array<Record<string, string | number>> = view === 'expense' && stackedGroups
     ? stackedGroups.data
     : chartPayout.monthlyBreakdown.map(m => ({ ...m }));
 
-  const viewTitle = view === 'income' ? 'Ingresos' : view === 'expense' ? 'Egresos por grupo' : 'Ingresos vs Egresos';
+  const stackLabel: Record<StackBy, string> = { group: 'grupo', kind: 'tipo de proveedor', vendor: 'proveedor' };
+  const viewTitle = view === 'income' ? 'Ingresos' : view === 'expense' ? `Egresos por ${stackLabel[stackBy]}` : 'Ingresos vs Egresos';
 
   return (
     <div className="space-y-6">
@@ -339,6 +412,77 @@ export default function IncomeExpenseTab({
               </div>
             </div>
           </div>
+
+          {/* Proveedores, servicios y categorías */}
+          <div className="border-t border-slate-100 pt-4 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-rose-700">Proveedores, servicios y categorías</p>
+              <input
+                type="search"
+                value={filters.search ?? ''}
+                onChange={e => setFilters(f => ({ ...f, search: e.target.value }))}
+                placeholder="Buscar: luz, internet, Air-e, predial…"
+                aria-label="Buscar en egresos"
+                className="w-full sm:w-72 px-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"
+              />
+            </div>
+
+            {kindRows.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-slate-500 w-full sm:w-24 shrink-0">Tipo</span>
+                {kindRows.map(r => (
+                  <Chip
+                    key={r.key}
+                    active={kindSelected(r.key)}
+                    onClick={() => setFilters(f => ({ ...f, vendorKinds: toggleInList(f.vendorKinds ?? null, r.key, allKinds), vendors: null }))}
+                  >
+                    {vendorKindIcon(r.key)} {vendorKindLabel(r.key)} <span className="opacity-60 font-normal">{formatCurrency(r.total)}</span>
+                  </Chip>
+                ))}
+              </div>
+            )}
+
+            {vendorChoices.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-slate-500 w-full sm:w-24 shrink-0">Proveedor</span>
+                {vendorChips.map(r => (
+                  <Chip
+                    key={r.key}
+                    active={vendorSelected(r.key)}
+                    title={vendorKindLabel(r.kind)}
+                    onClick={() => setFilters(f => ({ ...f, vendors: toggleInList(f.vendors ?? null, r.key, vendorChoices.map(v => v.key)) }))}
+                  >
+                    {vendorKindIcon(r.kind)} {r.label} <span className="opacity-60 font-normal">{formatCurrency(r.total)}</span>
+                  </Chip>
+                ))}
+                {vendorChoices.length > COLLAPSED_CHIPS && (
+                  <button type="button" onClick={() => setShowAllVendors(s => !s)} className="text-xs font-semibold text-blue-600 hover:underline">
+                    {showAllVendors ? 'Ver menos' : `Ver todos (${vendorChoices.length})`}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {categoryRows.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-slate-500 w-full sm:w-24 shrink-0">Categoría</span>
+                {categoryChips.map(r => (
+                  <Chip
+                    key={r.key}
+                    active={categorySelected(r.key)}
+                    onClick={() => setFilters(f => ({ ...f, categories: toggleInList(f.categories ?? null, r.key, allCategories) }))}
+                  >
+                    {r.key} <span className="opacity-60 font-normal">{formatCurrency(r.total)}</span>
+                  </Chip>
+                ))}
+                {categoryRows.length > COLLAPSED_CHIPS && (
+                  <button type="button" onClick={() => setShowAllCategories(s => !s)} className="text-xs font-semibold text-blue-600 hover:underline">
+                    {showAllCategories ? 'Ver menos' : `Ver todas (${categoryRows.length})`}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -373,11 +517,26 @@ export default function IncomeExpenseTab({
       {/* Chart */}
       <div className="bg-white border border-slate-100 rounded-2xl p-4 sm:p-6 shadow-sm">
         <div className="flex items-center justify-between flex-wrap gap-2 mb-4">
+          {view === 'expense' && analysis && (
+            <div className="order-2 inline-flex rounded-lg border border-slate-200 overflow-hidden" role="group" aria-label="Apilar egresos por">
+              {([['group', 'Por grupo'], ['kind', 'Por tipo'], ['vendor', 'Por proveedor']] as const).map(([v, label]) => (
+                <button
+                  key={v}
+                  type="button"
+                  aria-pressed={stackBy === v}
+                  onClick={() => setStackBy(v)}
+                  className={`px-3 py-1.5 text-xs font-semibold ${stackBy === v ? 'bg-slate-800 text-white' : 'bg-white text-slate-600 hover:bg-slate-50'}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
           <div>
             <h3 className="font-bold text-slate-800">{viewTitle} {granularityLabel[granularity]}</h3>
             <p className="text-xs text-slate-500 mt-0.5">
               {view === 'expense'
-                ? 'Cada color es un grupo de egreso. Usa los filtros para aislar servicios públicos, aseo, mantenimiento…'
+                ? `Cada color es un ${stackLabel[stackBy]}${stackBy === 'vendor' ? ' (los 8 con más gasto)' : ''}. Usa los filtros para aislar servicios públicos, aseo, mantenimiento…`
                 : view === 'income'
                   ? 'Verde sólido = confirmado · Verde rayado = esperado (sin confirmar)'
                   : 'Verde sólido = confirmado · Verde rayado = esperado (sin confirmar) · Rojo = egresos · Línea = utilidad real'}
@@ -418,15 +577,15 @@ export default function IncomeExpenseTab({
             {view === 'both' && (
               <Bar dataKey="expenses" name="Egresos" fill="#ef4444" radius={[3, 3, 0, 0]} maxBarSize={40} opacity={0.85} />
             )}
-            {view === 'expense' && stackedGroups && stackedGroups.groups.map((g, i) => (
+            {view === 'expense' && stackedGroups && stackedGroups.series.map((s, i) => (
               <Bar
-                key={g}
-                dataKey={g}
-                name={groupLabel(g)}
+                key={s.dataKey}
+                dataKey={s.dataKey}
+                name={s.name}
                 stackId="expenses"
-                fill={GROUP_COLORS[g]}
+                fill={s.color}
                 maxBarSize={44}
-                radius={i === stackedGroups.groups.length - 1 ? [3, 3, 0, 0] : [0, 0, 0, 0]}
+                radius={i === stackedGroups.series.length - 1 ? [3, 3, 0, 0] : [0, 0, 0, 0]}
               />
             ))}
             {view === 'expense' && !stackedGroups && (
@@ -501,7 +660,49 @@ export default function IncomeExpenseTab({
               })}
             </div>
           </div>
+          {vendorChoices.length > 0 && (
+            <div className="bg-white border border-slate-100 rounded-2xl p-4 sm:p-5 shadow-sm md:col-span-2">
+              <h4 className="text-sm font-bold text-slate-800 mb-1">
+                Egresos por proveedor{effective.vendorKinds ? ` · ${effective.vendorKinds.map(vendorKindLabel).join(', ')}` : ''}
+              </h4>
+              <p className="text-[11px] text-slate-500 mb-3">Los 10 con más gasto del período. Clic para verlo solo.</p>
+              <div className="grid sm:grid-cols-2 gap-x-6 gap-y-2">
+                {vendorChoices.slice(0, 10).map(r => {
+                  const only = effective.vendors?.length === 1 && effective.vendors[0] === r.key;
+                  return (
+                    <button
+                      key={r.key}
+                      type="button"
+                      onClick={() => setFilters(f => ({ ...f, vendors: only ? null : [r.key] }))}
+                      className={`w-full text-left group ${vendorSelected(r.key) ? '' : 'opacity-40'}`}
+                    >
+                      <div className="flex items-center justify-between text-xs mb-0.5 gap-2">
+                        <span className="font-semibold text-slate-700 truncate">
+                          {vendorKindIcon(r.kind)} {r.label} <span className="font-normal text-slate-400">· {r.count}</span>
+                        </span>
+                        <span className="tabular-nums font-semibold text-slate-800 shrink-0">{formatCurrency(r.total)}</span>
+                      </div>
+                      <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+                        <div className="h-full rounded-full bg-rose-400 group-hover:opacity-80" style={{ width: `${(r.total / maxVendor) * 100}%` }} />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
+      )}
+
+      {/* Detalle filtrado */}
+      {analysis && (
+        <IncomeExpenseDetailTable
+          expenses={detailExpenses}
+          income={detailIncome}
+          vendorKindLabel={vendorKindLabel}
+          channelLabel={channelLabel}
+          fileTag={`${analysis.range.from.toISOString().slice(0, 10)}_${analysis.range.to.toISOString().slice(0, 10)}`}
+        />
       )}
 
       {/* Nota metodológica */}

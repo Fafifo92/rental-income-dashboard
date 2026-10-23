@@ -5,6 +5,7 @@ import { makeBackdropHandlers } from '@/lib/useBackdropClose';
 import { formatCurrency } from '@/lib/utils';
 import MoneyInput from '@/components/MoneyInput';
 import { parseMoney } from '@/lib/money';
+import { isPropertyArchived } from '@/lib/propertyStatus';
 import { KINDS, KINDS_FORM, kindDescription, defaultCategoryFor, type VendorForm, type PropShare } from './vendorTypes';
 
 interface Props {
@@ -239,6 +240,11 @@ function PropsSectionInForm({
                     className="w-4 h-4"
                   />
                   <span className="flex-1 text-sm text-slate-700 truncate">{p.name}</span>
+                  {isPropertyArchived(p) && (
+                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-200 text-slate-600" title="Ya no se administra: desmárcala para no repartirle facturas">
+                      archivada
+                    </span>
+                  )}
                 </label>
                 {sel && (
                   <div className="grid grid-cols-2 gap-2 mt-2 ml-6">

@@ -6,6 +6,8 @@ import {
   type ParsedBooking, type ConflictEntry, type DuplicateEntry, type ParsedPayoutLine, type ParsedResolution,
 } from './etl';
 import { findOrCreateListing } from './listings';
+import { listPropertiesSlim } from './properties';
+import { isPropertyArchived } from '@/lib/propertyStatus';
 import { inferOperationalFlags, isCancelled } from '@/lib/bookingStatus';
 import { todayISO } from '@/lib/dateUtils';
 import { isDemoMode } from '@/lib/demoMode';
@@ -768,10 +770,18 @@ export const listBookingAlerts = async (
 
   if (windowRes.error) return { data: null, error: windowRes.error.message };
 
-  const windowRows = (windowRes.data ?? []).filter(b => !isCancelled(b));
+  // Propiedades que ya no se administran: sin alertas operativas
+  const propsRes = await listPropertiesSlim();
+  const archivedPropIds = new Set(
+    (propsRes.data ?? []).filter(p => isPropertyArchived(p)).map(p => p.id),
+  );
+
   const listingToProperty = new Map(
     (listingsRes.data ?? []).map((l: { id: string; property_id: string }) => [l.id, l.property_id]),
   );
+  const isArchivedListing = (listingId: string | null | undefined) =>
+    !!listingId && archivedPropIds.has(listingToProperty.get(listingId) ?? '');
+  const windowRows = (windowRes.data ?? []).filter(b => !isCancelled(b) && !isArchivedListing(b.listing_id));
 
   // ── B. Última reserva completada por propiedad (para cleaning) ──────────────
   // Busca en los últimos 2 años para cubrir propiedades con baja rotación.
@@ -787,7 +797,7 @@ export const listBookingAlerts = async (
   // Por propiedad: la primera que aparezca (ordenado DESC) = la más reciente
   const lastBookingIdByProperty = new Map<string, string>();
   for (const b of (allCompleted ?? [])) {
-    if (isCancelled(b)) continue;
+    if (isCancelled(b) || isArchivedListing(b.listing_id)) continue;
     const propId = listingToProperty.get(b.listing_id);
     if (propId && !lastBookingIdByProperty.has(propId)) {
       lastBookingIdByProperty.set(propId, b.id);

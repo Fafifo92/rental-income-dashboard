@@ -196,8 +196,9 @@ export default function OccupancyGrid({
     setLoading(true);
 
     (async () => {
-      // 1. Fetch properties
-      const { data: props } = await listPropertiesSlim(propertyIds);
+      // 1. Fetch properties (las archivadas antes del rango no se muestran)
+      const { data: allProps } = await listPropertiesSlim(propertyIds);
+      const props = (allProps ?? []).filter(p => !p.archived_at || p.archived_at > from);
 
       if (cancelled) return;
       if (!props?.length) {

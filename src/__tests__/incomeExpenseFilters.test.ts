@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   buildFilteredIncomeExpense, summarizeExpenseGroups, summarizeIncomeChannels,
+  summarizeVendorKinds, summarizeExpenseVendors, listFilteredExpenses, listFilteredIncome,
   DEFAULT_INCOME_EXPENSE_FILTERS, type PayoutAnalysisInput,
 } from '@/services/financial';
 import type { Expense } from '@/types';
@@ -49,6 +50,36 @@ describe('buildFilteredIncomeExpense', () => {
     expect(direct.period.expected).toBe(500_000);
     const onlyAdj = buildFilteredIncomeExpense(input, { ...DEFAULT_INCOME_EXPENSE_FILTERS, includeBookings: false });
     expect(onlyAdj.period.received).toBe(50_000);
+  });
+
+  it('filtra por tipo de proveedor, proveedor, categoría y texto', () => {
+    const withVendors: PayoutAnalysisInput = {
+      ...input,
+      vendors: [
+        { id: 'v-luz', name: 'Air-e', kind: 'utility' },
+        { id: 'v-aseo', name: 'Dora', kind: 'cleaner' },
+      ],
+      expenses: input.expenses.map(e =>
+        e.id === 'e1' ? { ...e, vendor_id: 'v-luz' } : e.id === 'e2' ? { ...e, vendor_id: 'v-aseo' } : e,
+      ),
+    };
+    const base = DEFAULT_INCOME_EXPENSE_FILTERS;
+    expect(buildFilteredIncomeExpense(withVendors, { ...base, vendorKinds: ['utility'] }).totalExpenses).toBe(120_000);
+    expect(buildFilteredIncomeExpense(withVendors, { ...base, vendorKinds: ['none'] }).totalExpenses).toBe(200_000);
+    expect(buildFilteredIncomeExpense(withVendors, { ...base, vendors: ['id:v-aseo'] }).totalExpenses).toBe(60_000);
+    expect(buildFilteredIncomeExpense(withVendors, { ...base, categories: ['Mantenimiento'] }).totalExpenses).toBe(200_000);
+    expect(buildFilteredIncomeExpense(withVendors, { ...base, search: 'LUZ' }).totalExpenses).toBe(120_000);
+
+    const kinds = summarizeVendorKinds(withVendors);
+    expect(kinds.map(k => k.key)).toEqual(['none', 'utility', 'cleaner']);
+    const vendors = summarizeExpenseVendors(withVendors);
+    expect(vendors.find(v => v.key === 'id:v-luz')?.label).toBe('Air-e');
+
+    const rows = listFilteredExpenses({ ...withVendors, properties: [{ id: 'p1', name: 'Apto 811' }] }, { ...base, vendorKinds: ['utility'] });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ vendor: 'Air-e', property: 'Apto 811', recurring: true, amount: 120_000 });
+    const income = listFilteredIncome(withVendors, base);
+    expect(income.map(i => i.amount).sort((a, b) => a - b)).toEqual([50_000, 500_000, 900_000]);
   });
 
   it('resume grupos y canales del período', () => {

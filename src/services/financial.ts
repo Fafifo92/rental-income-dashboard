@@ -1,4 +1,6 @@
 import { getDemoBookings, listBookings } from './bookings';
+import { listPropertiesSlim } from './properties';
+import { listVendors } from './vendors';
 import { listExpenses } from './expenses';
 import { listAllRecurringExpensesForOwner } from './recurringExpenses';
 import { listAllBookingAdjustmentsForOwner } from './bookingAdjustments';
@@ -106,6 +108,9 @@ export interface BookingData {
   net_payout?: number | null;
   channel?: string | null;
   channel_fees?: number | null;
+  confirmation_code?: string | null;
+  guest_name?: string | null;
+  property_id?: string | null;
 }
 
 /**
@@ -253,6 +258,28 @@ const getPriorRange = (period: Period): DateRange => {
 const daysInRange = (r: DateRange): number =>
   Math.max(1, Math.ceil((r.to.getTime() - r.from.getTime()) / 86_400_000) + 1);
 
+/**
+ * Capacidad del portafolio para las noches disponibles (ocupación, RevPAR):
+ *  - número: N propiedades activas todo el período (comportamiento histórico)
+ *  - lista:  cada propiedad cuenta sus días hasta `archived_at` (si se archivó,
+ *            deja de sumar noches disponibles desde esa fecha; sus reservas
+ *            pasadas siguen contando en sus fechas).
+ */
+export type PropertyCapacity = number | Array<{ archived_at?: string | null }>;
+
+const availableNightsFor = (cap: PropertyCapacity, from: Date, to: Date): number => {
+  if (typeof cap === 'number') return daysInRange({ from, to }) * Math.max(1, cap);
+  let total = 0;
+  for (const p of cap) {
+    if (!p.archived_at) { total += daysInRange({ from, to }); continue; }
+    const lastManaged = new Date(p.archived_at + 'T00:00:00');
+    lastManaged.setDate(lastManaged.getDate() - 1);
+    if (lastManaged < from) continue;
+    total += daysInRange({ from, to: lastManaged < to ? lastManaged : to });
+  }
+  return Math.max(1, total);
+};
+
 // ─── Core KPI computation ─────────────────────────────────────────────────────
 
 const computeCore = (
@@ -260,7 +287,7 @@ const computeCore = (
   expenses: Expense[],
   adjustments: AdjData[],
   range: DateRange,
-  propertyCount = 1,
+  propertyCount: PropertyCapacity = 1,
 ): Omit<FinancialKPIs, 'vsLastPeriod' | 'isDemo' | 'propertyCount' | 'totalChannelFees'> => {
   const inRange = (d: string) => { const t = new Date(d + 'T12:00:00'); return t >= range.from && t <= range.to; };
 
@@ -301,8 +328,9 @@ const computeCore = (
   const contributionMargin  = subMoney(grossRevenue, totalVariableExpenses);
   const netProfit           = subMoney(contributionMargin, totalFixedExpenses);
 
-  // availableNights = días del período × número de propiedades en el portafolio
-  const availableNights = daysInRange(range) * Math.max(1, propertyCount);
+  // availableNights = días del período × propiedades administradas (las
+  // archivadas cuentan sólo hasta su fecha de archivo)
+  const availableNights = availableNightsFor(propertyCount, range.from, range.to);
   const occupancyRate   = availableNights > 0 ? Math.min(1, totalNights / availableNights) : 0;
   const adr    = totalNights > 0 ? bookingRevenue / totalNights : 0; // ADR = solo tarifa, sin ajustes
   const revpar = availableNights > 0 ? bookingRevenue / availableNights : 0;
@@ -366,7 +394,7 @@ const buildMonthlyPnL = (
   adjustments: AdjData[],
   range: DateRange,
   granularity: ChartGranularity,
-  propertyCount = 1,
+  propertyCount: PropertyCapacity = 1,
 ): MonthlyPnL[] => {
   const revMap    = new Map<string, number>();
   const nightsMap = new Map<string, number>();
@@ -415,7 +443,6 @@ const buildMonthlyPnL = (
     add(expMap, keyFn(new Date(e.date + 'T12:00:00')), e.amount);
   }
 
-  const pc = Math.max(1, propertyCount);
   const result: MonthlyPnL[] = [];
 
   if (granularity === 'month') {
@@ -427,8 +454,8 @@ const buildMonthlyPnL = (
       const revenue        = Math.round(revMap.get(k) ?? 0);
       const expense        = Math.round(expMap.get(k) ?? 0);
       const nights         = nightsMap.get(k) ?? 0;
-      const daysInMo       = new Date(cur.getFullYear(), cur.getMonth() + 1, 0).getDate();
-      const availableNights = daysInMo * pc;
+      const monthEnd       = new Date(cur.getFullYear(), cur.getMonth() + 1, 0);
+      const availableNights = availableNightsFor(propertyCount, new Date(cur), monthEnd);
       result.push({ month: `${MONTHS_ES[cur.getMonth()]} ${yr2}`, revenue, expenses: expense, netProfit: revenue - expense, nights, availableNights, occupancy: Math.min(100, Math.round(nights / availableNights * 100)) });
       cur.setMonth(cur.getMonth() + 1);
     }
@@ -439,7 +466,9 @@ const buildMonthlyPnL = (
       const revenue        = Math.round(revMap.get(k) ?? 0);
       const expense        = Math.round(expMap.get(k) ?? 0);
       const nights         = nightsMap.get(k) ?? 0;
-      const availableNights = 7 * pc;
+      const weekEnd        = new Date(cur);
+      weekEnd.setDate(weekEnd.getDate() + 6);
+      const availableNights = availableNightsFor(propertyCount, new Date(cur), weekEnd);
       result.push({ month: weekLabel(cur), revenue, expenses: expense, netProfit: revenue - expense, nights, availableNights, occupancy: Math.min(100, Math.round(nights / availableNights * 100)) });
       cur.setDate(cur.getDate() + 7);
     }
@@ -452,7 +481,7 @@ const buildMonthlyPnL = (
       const revenue        = Math.round(revMap.get(k) ?? 0);
       const expense        = Math.round(expMap.get(k) ?? 0);
       const nights         = nightsMap.get(k) ?? 0;
-      const availableNights = pc; // 1 día × N propiedades
+      const availableNights = availableNightsFor(propertyCount, new Date(cur), new Date(cur)); // 1 día × propiedades activas
       result.push({ month: `${cur.getDate()} ${MONTHS_ES[cur.getMonth()]}`, revenue, expenses: expense, netProfit: revenue - expense, nights, availableNights, occupancy: Math.min(100, Math.round(nights / availableNights * 100)) });
       cur.setDate(cur.getDate() + 1);
     }
@@ -471,7 +500,7 @@ const buildMonthlyPnLByBookings = (
   expenses: Expense[],
   adjustments: AdjData[],
   range: DateRange,
-  propertyCount = 1,
+  propertyCount: PropertyCapacity = 1,
 ): MonthlyPnL[] => {
   const revMap    = new Map<string, number>();
   const nightsMap = new Map<string, number>();
@@ -506,7 +535,6 @@ const buildMonthlyPnLByBookings = (
     add(expMap, monthFmt(new Date(e.date + 'T12:00:00')), e.amount);
   }
 
-  const pc = Math.max(1, propertyCount);
   const result: MonthlyPnL[] = [];
   const cur = new Date(range.from.getFullYear(), range.from.getMonth(), 1);
   const end = new Date(range.to.getFullYear(), range.to.getMonth() + 1, 1);
@@ -516,8 +544,8 @@ const buildMonthlyPnLByBookings = (
     const revenue        = Math.round(revMap.get(k) ?? 0);
     const expense        = Math.round(expMap.get(k) ?? 0);
     const nights         = nightsMap.get(k) ?? 0;
-    const daysInMo       = new Date(cur.getFullYear(), cur.getMonth() + 1, 0).getDate();
-    const availableNights = daysInMo * pc;
+    const monthEnd       = new Date(cur.getFullYear(), cur.getMonth() + 1, 0);
+    const availableNights = availableNightsFor(propertyCount, new Date(cur), monthEnd);
     result.push({ month: `${MONTHS_ES[cur.getMonth()]} ${yr2}`, revenue, expenses: expense, netProfit: revenue - expense, nights, availableNights, occupancy: Math.min(100, Math.round(nights / availableNights * 100)) });
     cur.setMonth(cur.getMonth() + 1);
   }
@@ -726,6 +754,14 @@ export interface IncomeExpenseFilters {
   /** null = todos los grupos de egreso. */
   expenseGroups: ExpenseGroupKey[] | null;
   expenseNature: 'all' | 'fixed' | 'variable';
+  /** Tipo de proveedor (utility, admin, cleaner…, 'none' = sin proveedor). null = todos. */
+  vendorKinds?: string[] | null;
+  /** Proveedores concretos (ver `expenseVendorKey`). null = todos. */
+  vendors?: string[] | null;
+  /** Categoría del gasto tal como se registró. null = todas. */
+  categories?: string[] | null;
+  /** Texto libre sobre descripción, proveedor y categoría. */
+  search?: string;
 }
 
 export const DEFAULT_INCOME_EXPENSE_FILTERS: IncomeExpenseFilters = {
@@ -734,13 +770,53 @@ export const DEFAULT_INCOME_EXPENSE_FILTERS: IncomeExpenseFilters = {
   channels: null,
   expenseGroups: null,
   expenseNature: 'all',
+  vendorKinds: null,
+  vendors: null,
+  categories: null,
+  search: '',
 };
+
+export interface AnalysisVendor {
+  id: string;
+  name: string;
+  kind: string;
+}
+
+export interface AnalysisProperty {
+  id: string;
+  name: string;
+  archived_at?: string | null;
+}
+
+/** Clave estable del proveedor de un gasto: id del vendor, o el texto libre, o 'none'. */
+export const expenseVendorKey = (e: Expense): string => {
+  if (e.vendor_id) return `id:${e.vendor_id}`;
+  const txt = (e.vendor ?? '').trim().toLowerCase();
+  return txt ? `txt:${txt}` : 'none';
+};
+
+const vendorIndex = (input: PayoutAnalysisInput): Map<string, AnalysisVendor> =>
+  new Map((input.vendors ?? []).map(v => [v.id, v]));
+
+/** Tipo de proveedor del gasto ('none' si no tiene proveedor registrado). */
+export const expenseVendorKind = (e: Expense, vendors: Map<string, AnalysisVendor>): string =>
+  (e.vendor_id && vendors.get(e.vendor_id)?.kind) || 'none';
+
+export const expenseVendorLabel = (e: Expense, vendors: Map<string, AnalysisVendor>): string =>
+  (e.vendor_id && vendors.get(e.vendor_id)?.name) || (e.vendor ?? '').trim() || 'Sin proveedor';
+
+const normalizeText = (s: string | null | undefined): string =>
+  String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
 /** Datos crudos para recalcular «Ingresos vs Egresos» en el cliente con filtros. */
 export interface PayoutAnalysisInput {
   bookings: BookingData[];
   expenses: Expense[];
   adjustments: AdjData[];
+  /** Proveedores (para filtrar por tipo y nombre). */
+  vendors?: AnalysisVendor[];
+  /** Propiedades (nombres para la tabla de detalle). */
+  properties?: AnalysisProperty[];
   /** Rango del período (KPIs). */
   range: DateRange;
   /** Rango del gráfico. */
@@ -756,19 +832,36 @@ export interface FilteredIncomeExpense {
   variableExpenses: number;
 }
 
+/** ¿El gasto pasa los filtros de egreso? (grupo, naturaleza, tipo de proveedor, proveedor, categoría, texto) */
+const expensePasses = (e: Expense, f: IncomeExpenseFilters, vendors: Map<string, AnalysisVendor>): boolean => {
+  if (f.expenseGroups && !f.expenseGroups.includes(expenseGroupOf(e))) return false;
+  if (f.expenseNature === 'fixed' && !isRecurringExpense(e)) return false;
+  if (f.expenseNature === 'variable' && isRecurringExpense(e)) return false;
+  if (f.vendorKinds && !f.vendorKinds.includes(expenseVendorKind(e, vendors))) return false;
+  if (f.vendors && !f.vendors.includes(expenseVendorKey(e))) return false;
+  if (f.categories && !f.categories.includes((e.category ?? '').trim() || 'Sin categoría')) return false;
+  const q = normalizeText(f.search).trim();
+  if (q) {
+    const hay = normalizeText(`${e.description ?? ''} ${expenseVendorLabel(e, vendors)} ${e.category ?? ''}`);
+    if (!hay.includes(q)) return false;
+  }
+  return true;
+};
+
 const applyIncomeExpenseFilters = (input: PayoutAnalysisInput, f: IncomeExpenseFilters) => {
+  const vendors = vendorIndex(input);
   const bookings = f.includeBookings
     ? input.bookings.filter(b => !f.channels || f.channels.includes(channelKeyOf(b.channel)))
     : [];
   const adjustments = f.includeAdjustments ? input.adjustments : [];
-  const expenses = input.expenses.filter(e => {
-    if (f.expenseGroups && !f.expenseGroups.includes(expenseGroupOf(e))) return false;
-    if (f.expenseNature === 'fixed' && !isRecurringExpense(e)) return false;
-    if (f.expenseNature === 'variable' && isRecurringExpense(e)) return false;
-    return true;
-  });
+  const expenses = input.expenses.filter(e => expensePasses(e, f, vendors));
   return { bookings, adjustments, expenses };
 };
+
+/** true si hay algún filtro de egreso distinto del valor por defecto. */
+export const hasExpenseFilters = (f: IncomeExpenseFilters): boolean =>
+  f.expenseGroups !== null || f.expenseNature !== 'all' || !!f.vendorKinds || !!f.vendors ||
+  !!f.categories || !!(f.search ?? '').trim();
 
 /** Misma lógica que el gráfico original (`buildPayoutBreakdown`), aplicando filtros. */
 export const buildFilteredIncomeExpense = (
@@ -814,6 +907,142 @@ export const summarizeExpenseGroups = (input: PayoutAnalysisInput): BreakdownRow
     map.set(key, row);
   }
   return [...map.values()].sort((a, b) => b.total - a.total);
+};
+
+export interface VendorBreakdownRow extends BreakdownRow {
+  label: string;
+  kind: string;
+}
+
+/** Totales del período por proveedor (con su tipo). */
+export const summarizeExpenseVendors = (input: PayoutAnalysisInput): VendorBreakdownRow[] => {
+  const vendors = vendorIndex(input);
+  const inPeriod = (d: string) => { const t = new Date(d + 'T12:00:00'); return t >= input.range.from && t <= input.range.to; };
+  const map = new Map<string, VendorBreakdownRow>();
+  for (const e of input.expenses) {
+    if (!e.date || !inPeriod(e.date)) continue;
+    const key = expenseVendorKey(e);
+    const row = map.get(key) ?? { key, label: expenseVendorLabel(e, vendors), kind: expenseVendorKind(e, vendors), total: 0, count: 0 };
+    row.total = addMoney(row.total, e.amount);
+    row.count++;
+    map.set(key, row);
+  }
+  return [...map.values()].sort((a, b) => b.total - a.total);
+};
+
+/** Totales del período por tipo de proveedor. */
+export const summarizeVendorKinds = (input: PayoutAnalysisInput): BreakdownRow[] => {
+  const totals = new Map<string, BreakdownRow>();
+  for (const v of summarizeExpenseVendors(input)) {
+    const row = totals.get(v.kind) ?? { key: v.kind, total: 0, count: 0 };
+    row.total = addMoney(row.total, v.total);
+    row.count += v.count;
+    totals.set(v.kind, row);
+  }
+  return [...totals.values()].sort((a, b) => b.total - a.total);
+};
+
+/** Totales del período por categoría registrada. */
+export const summarizeExpenseCategories = (input: PayoutAnalysisInput): BreakdownRow[] => {
+  const inPeriod = (d: string) => { const t = new Date(d + 'T12:00:00'); return t >= input.range.from && t <= input.range.to; };
+  const map = new Map<string, BreakdownRow>();
+  for (const e of input.expenses) {
+    if (!e.date || !inPeriod(e.date)) continue;
+    const key = (e.category ?? '').trim() || 'Sin categoría';
+    const row = map.get(key) ?? { key, total: 0, count: 0 };
+    row.total = addMoney(row.total, e.amount);
+    row.count++;
+    map.set(key, row);
+  }
+  return [...map.values()].sort((a, b) => b.total - a.total);
+};
+
+export interface ExpenseDetailRow {
+  id: string;
+  date: string;
+  category: string;
+  group: ExpenseGroupKey;
+  vendor: string;
+  vendorKind: string;
+  property: string;
+  description: string;
+  recurring: boolean;
+  amount: number;
+}
+
+export interface IncomeDetailRow {
+  id: string;
+  date: string;
+  source: 'booking' | 'adjustment';
+  concept: string;
+  channel: string;
+  property: string;
+  confirmed: boolean;
+  amount: number;
+}
+
+/** Filas de egreso del PERÍODO que cumplen los filtros (para la tabla de detalle). */
+export const listFilteredExpenses = (input: PayoutAnalysisInput, f: IncomeExpenseFilters): ExpenseDetailRow[] => {
+  const vendors = vendorIndex(input);
+  const propName = new Map((input.properties ?? []).map(p => [p.id, p.name]));
+  const inPeriod = (d: string) => { const t = new Date(d + 'T12:00:00'); return t >= input.range.from && t <= input.range.to; };
+  return input.expenses
+    .filter(e => e.date && inPeriod(e.date) && expensePasses(e, f, vendors))
+    .map(e => ({
+      id: e.id,
+      date: e.date,
+      category: (e.category ?? '').trim() || 'Sin categoría',
+      group: expenseGroupOf(e),
+      vendor: expenseVendorLabel(e, vendors),
+      vendorKind: expenseVendorKind(e, vendors),
+      property: e.property_id ? (propName.get(e.property_id) ?? '—') : 'General',
+      description: e.description ?? '',
+      recurring: isRecurringExpense(e),
+      amount: e.amount,
+    }))
+    .sort((a, b) => b.date.localeCompare(a.date));
+};
+
+const ADJ_LABEL: Record<string, string> = {
+  extra_income: 'Ingreso extra', extra_guest_fee: 'Huésped adicional', discount: 'Descuento',
+  damage_charge: 'Cobro por daños', platform_refund: 'Reembolso plataforma',
+};
+
+/** Filas de ingreso del PERÍODO que cumplen los filtros (reservas por check-in + ajustes con cuenta). */
+export const listFilteredIncome = (input: PayoutAnalysisInput, f: IncomeExpenseFilters): IncomeDetailRow[] => {
+  const propName = new Map((input.properties ?? []).map(p => [p.id, p.name]));
+  const inPeriod = (d: string) => { const t = new Date(d + 'T12:00:00'); return t >= input.range.from && t <= input.range.to; };
+  const { bookings, adjustments } = applyIncomeExpenseFilters(input, f);
+  const rows: IncomeDetailRow[] = [];
+  bookings.forEach((b, i) => {
+    if (b.status.toLowerCase().includes('cancel') || !b.start_date || !inPeriod(b.start_date)) return;
+    const confirmed = b.payout_bank_account_id != null;
+    rows.push({
+      id: b.id ?? `b${i}`,
+      date: b.start_date,
+      source: 'booking',
+      concept: [b.confirmation_code, b.guest_name].filter(Boolean).join(' · ') || 'Reserva',
+      channel: channelKeyOf(b.channel),
+      property: b.property_id ? (propName.get(b.property_id) ?? '—') : '—',
+      confirmed,
+      amount: confirmed ? (b.net_payout ?? b.revenue) : b.revenue,
+    });
+  });
+  adjustments.forEach((a, i) => {
+    if (!a.date || !inPeriod(a.date) || !a.bank_account_id) return;
+    const amount = Number(a.amount) || 0;
+    rows.push({
+      id: `adj${i}`,
+      date: a.date,
+      source: 'adjustment',
+      concept: ADJ_LABEL[a.kind] ?? a.kind,
+      channel: '',
+      property: '—',
+      confirmed: true,
+      amount: a.kind === 'discount' ? -amount : amount,
+    });
+  });
+  return rows.sort((a, b) => b.date.localeCompare(a.date));
 };
 
 /** Ingresos del período por canal (reservas no canceladas, por check-in). */
@@ -916,6 +1145,9 @@ export const computeFinancials = async (
         net_payout: r.net_payout !== null && r.net_payout !== undefined ? Number(r.net_payout) : null,
         channel:      r.channel ?? null,
         channel_fees: r.channel_fees !== null && r.channel_fees !== undefined ? Number(r.channel_fees) : null,
+        confirmation_code: r.confirmation_code ?? null,
+        guest_name:   r.guest_name ?? null,
+        property_id:  r.listings?.property_id ?? null,
       }));
       rawBookingFees = bookingRes.data.map(r => ({
         start_date: r.start_date ?? null,
@@ -943,6 +1175,9 @@ export const computeFinancials = async (
         net_payout: r.net_payout !== null && r.net_payout !== undefined ? Number(r.net_payout) : null,
         channel:      r.channel ?? null,
         channel_fees: r.channel_fees !== null && r.channel_fees !== undefined ? Number(r.channel_fees) : null,
+        confirmation_code: r.confirmation_code ?? null,
+        guest_name:   r.guest_name ?? null,
+        property_id:  r.listings?.property_id ?? null,
       }));
     }
   }
@@ -1025,14 +1260,25 @@ export const computeFinancials = async (
     return getPriorRange(period);
   })();
 
-  // Compute propertyCount: number of distinct listings in the loaded set.
-  // If propertyIds is explicitly provided, use that count; otherwise count unique listing_ids.
-  const propertyCount = propertyIds
+  // Capacidad: propiedades del portafolio (o las filtradas) con su fecha de
+  // archivo, para que una propiedad que ya no se administra deje de sumar
+  // noches disponibles desde esa fecha. Fallback histórico: N propiedades.
+  const fallbackCount = propertyIds
     ? propertyIds.length
     : new Set(bookings.map(b => b.listing_id).filter(Boolean)).size || 1;
+  let capacity: PropertyCapacity = fallbackCount;
+  const [propsRes, vendorsRes] = await Promise.all([listPropertiesSlim(propertyIds), listVendors()]);
+  const analysisProps: AnalysisProperty[] = propsRes.data ?? [];
+  if (isAuthenticated && !isDemo && analysisProps.length > 0) {
+    capacity = analysisProps;
+  }
+  const analysisVendors: AnalysisVendor[] = (vendorsRes.data ?? []).map(v => ({ id: v.id, name: v.name, kind: v.kind }));
+  const propertyCount = typeof capacity === 'number'
+    ? capacity
+    : capacity.filter(p => !p.archived_at || p.archived_at > dateFmt(range.from)).length || 1;
 
-  const core  = computeCore(bookings, expenses, adjustments, range, propertyCount);
-  const prior = computeCore(bookings, expenses, adjustments, priorRange, propertyCount);
+  const core  = computeCore(bookings, expenses, adjustments, range, capacity);
+  const prior = computeCore(bookings, expenses, adjustments, priorRange, capacity);
 
   const kpis: FinancialKPIs = {
     ...core,
@@ -1073,7 +1319,7 @@ export const computeFinancials = async (
     return 'month'; // this-year, all
   })();
 
-  const monthlyPnL = buildMonthlyPnL(bookings, expenses, adjustments, chartRange, granularity, propertyCount);
+  const monthlyPnL = buildMonthlyPnL(bookings, expenses, adjustments, chartRange, granularity, capacity);
 
   // Export range: always monthly for export (PDF/Excel readability)
   const exportRange = (() => {
@@ -1094,8 +1340,8 @@ export const computeFinancials = async (
     }
     return range;
   })();
-  const exportMonthly   = buildMonthlyPnL(bookings, expenses, adjustments, exportRange, 'month', propertyCount);
-  const exportMonthlyByBookings = buildMonthlyPnLByBookings(bookings, expenses, adjustments, exportRange, propertyCount);
+  const exportMonthly   = buildMonthlyPnL(bookings, expenses, adjustments, exportRange, 'month', capacity);
+  const exportMonthlyByBookings = buildMonthlyPnLByBookings(bookings, expenses, adjustments, exportRange, capacity);
   const payoutBreakdown = buildPayoutBreakdown(bookings, expenses, adjustments, chartRange, granularity);
 
   const inPeriod = (d: string) => { const t = new Date(d + 'T12:00:00'); return t >= range.from && t <= range.to; };
@@ -1103,7 +1349,10 @@ export const computeFinancials = async (
 
   const channelBreakdown = buildChannelBreakdown(bookings, expenses, range);
 
-  const payoutAnalysis: PayoutAnalysisInput = { bookings, expenses, adjustments, range, chartRange, granularity };
+  const payoutAnalysis: PayoutAnalysisInput = {
+    bookings, expenses, adjustments, range, chartRange, granularity,
+    vendors: analysisVendors, properties: analysisProps,
+  };
 
   return { kpis, monthlyPnL, exportMonthly, exportMonthlyByBookings, payoutBreakdown, granularity, expensesInPeriod, channelBreakdown, payoutAnalysis };
 };

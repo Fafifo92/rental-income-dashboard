@@ -7,6 +7,8 @@ export interface Property {
   owner_id: string;
   created_at?: string | null;
   group_id?: string | null;
+  /** Primer día en que ya no se administra (NULL = activa). */
+  archived_at?: string | null;
 }
 
 export const DEMO_PROPERTIES: Property[] = [

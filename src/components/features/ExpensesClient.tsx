@@ -43,6 +43,7 @@ import PendingPayablesPanel from './expenses/PendingPayablesPanel';
 import ExpensesTabsBar from './expenses/ExpensesTabsBar';
 import DeleteExpenseConfirm from './expenses/DeleteExpenseConfirm';
 import ExpensesFormsModals from './expenses/ExpensesFormsModals';
+import { selectableProperties } from '@/lib/propertyStatus';
 
 export default function ExpensesClient() {
   const authStatus = useAuth();
@@ -668,7 +669,7 @@ export default function ExpensesClient() {
             return ok;
           },
         }}
-        properties={properties}
+        properties={selectableProperties(properties, [propertyIds.length === 1 ? propertyIds[0] : null])}
         bankAccounts={bankAccounts}
         vendorSuggestions={vendorSuggestions}
         saveError={saveError}

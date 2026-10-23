@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import { type BankAccountRow, type VendorRow, type VendorPropertyRow, type PropertyRow, EXPENSE_CATEGORIES } from '@/types/database';
 import { listVendorProperties, computeShares } from '@/services/vendorProperties';
+import { wasManagedInMonth } from '@/lib/propertyStatus';
 import { listProperties } from '@/services/properties';
 import { createSharedBill } from '@/services/sharedBills';
 import { formatCurrency } from '@/lib/utils';
@@ -58,10 +59,11 @@ export default function SharedBillPayModal({
         listVendorProperties(vendor.id),
         listProperties(),
       ]);
-      if (vpRes.data) setVps(vpRes.data);
+      const archivedIds = new Set((pRes.data ?? []).filter(p => !wasManagedInMonth(p, yearMonth)).map(p => p.id));
+      if (vpRes.data) setVps(vpRes.data.filter(vp => !archivedIds.has(vp.property_id)));
       if (pRes.data) setProperties(pRes.data);
     })();
-  }, [vendor.id]);
+  }, [vendor.id, yearMonth]);
 
   const propName = (id: string) => properties.find(p => p.id === id)?.name ?? id.slice(0, 8);
 

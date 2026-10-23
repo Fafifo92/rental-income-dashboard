@@ -245,6 +245,8 @@ export type PropertyRow = {
   /** Registro Nacional de Turismo (Colombia). */
   rnt: string | null;
   group_id: string | null;
+  /** Primer día en que ya no se administra (NULL = activa). migration_060. */
+  archived_at?: string | null;
 };
 
 export type PropertyGroupRow = {

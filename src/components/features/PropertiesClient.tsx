@@ -1,7 +1,10 @@
 import { useState, useEffect, useMemo } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useAuth } from '../../lib/useAuth';
-import { listProperties } from '../../services/properties';
+import { listProperties, setPropertyArchived } from '../../services/properties';
+import { isPropertyArchived } from '@/lib/propertyStatus';
+import { toast } from '@/lib/toast';
+import ArchivePropertyModal from './properties/ArchivePropertyModal';
 import { listPropertyGroups } from '../../services/propertyGroups';
 import { listPropertyTags, listAllTagAssignments } from '../../services/propertyTags';
 import { listVendors } from '../../services/vendors';
@@ -29,6 +32,8 @@ export default function PropertiesClient() {
   const [showGroupsMgr, setShowGroupsMgr] = useState(false);
   const [showTagsMgr, setShowTagsMgr] = useState(false);
   const [editing, setEditing]         = useState<Property | null>(null);
+  const [archiving, setArchiving]     = useState<Property | null>(null);
+  const [showArchived, setShowArchived] = useState(true);
   const isDemo                        = authStatus !== 'authed';
 
   useEffect(() => {
@@ -90,19 +95,39 @@ export default function PropertiesClient() {
 
   const groupById = useMemo(() => new Map(groups.map(g => [g.id, g])), [groups]);
 
+  // Las archivadas («ya no se administran») salen de los grupos y van al final.
+  const activeProperties = useMemo(() => properties.filter(p => !isPropertyArchived(p)), [properties]);
+  const archivedProperties = useMemo(() => properties.filter(p => isPropertyArchived(p)), [properties]);
+
   const grouped = useMemo(() => {
     const sortedGroups = [...groups].sort(
       (a, b) => (a.sort_order - b.sort_order) || a.name.localeCompare(b.name),
     );
     const sections: { group: PropertyGroupRow | null; items: Property[] }[] = [];
     sortedGroups.forEach(g => {
-      const items = properties.filter(p => p.group_id === g.id);
+      const items = activeProperties.filter(p => p.group_id === g.id);
       if (items.length > 0) sections.push({ group: g, items });
     });
-    const ungrouped = properties.filter(p => !p.group_id);
+    const ungrouped = activeProperties.filter(p => !p.group_id);
     if (ungrouped.length > 0) sections.push({ group: null, items: ungrouped });
     return sections;
-  }, [groups, properties]);
+  }, [groups, activeProperties]);
+
+  const archiveProperty = async (p: Property, archivedAt: string) => {
+    const res = await setPropertyArchived(p.id, archivedAt);
+    if (res.error) { toast.error(res.error); return; }
+    setProperties(prev => prev.map(x => (x.id === p.id ? { ...x, archived_at: archivedAt } : x)));
+    setArchiving(null);
+    toast.success(`«${p.name}» archivada. Sus datos siguen en los informes.`);
+  };
+
+  const restoreProperty = async (p: Property) => {
+    if (!confirm(`¿Reactivar «${p.name}»? Volverá a aparecer como activa en formularios, ocupación y repartos.`)) return;
+    const res = await setPropertyArchived(p.id, null);
+    if (res.error) { toast.error(res.error); return; }
+    setProperties(prev => prev.map(x => (x.id === p.id ? { ...x, archived_at: null } : x)));
+    toast.success(`«${p.name}» reactivada.`);
+  };
 
   if (authStatus === 'checking' || loading) {
     return (
@@ -138,7 +163,8 @@ export default function PropertiesClient() {
             )}
           </h2>
           <p className="text-slate-500 text-sm mt-0.5">
-            {properties.length} propiedad{properties.length !== 1 ? 'es' : ''} registrada{properties.length !== 1 ? 's' : ''}
+            {activeProperties.length} propiedad{activeProperties.length !== 1 ? 'es' : ''} activa{activeProperties.length !== 1 ? 's' : ''}
+            {archivedProperties.length > 0 && ` · ${archivedProperties.length} archivada${archivedProperties.length !== 1 ? 's' : ''}`}
           </p>
         </div>
 
@@ -201,7 +227,7 @@ export default function PropertiesClient() {
         </motion.div>
       ) : isDemo || groups.length === 0 ? (
         <div data-tour="properties-grid" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-          {properties.map((p, i) => (
+          {activeProperties.map((p, i) => (
             <PropertyCard
               key={p.id}
               property={p}
@@ -211,6 +237,7 @@ export default function PropertiesClient() {
               tags={tagsByPropertyId.get(p.id) ?? []}
               utilities={utilitiesByProperty.get(p.id) ?? []}
               onEdit={!isDemo ? () => setEditing(p) : undefined}
+              onArchive={!isDemo ? () => setArchiving(p) : undefined}
             />
           ))}
         </div>
@@ -238,11 +265,49 @@ export default function PropertiesClient() {
                     tags={tagsByPropertyId.get(p.id) ?? []}
                     utilities={utilitiesByProperty.get(p.id) ?? []}
                     onEdit={() => setEditing(p)}
+                    onArchive={() => setArchiving(p)}
                   />
                 ))}
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Propiedades que ya no se administran */}
+      {!isDemo && archivedProperties.length > 0 && (
+        <div className="mt-10">
+          <button
+            type="button"
+            onClick={() => setShowArchived(s => !s)}
+            className="flex items-center gap-2 mb-3 text-left"
+            aria-expanded={showArchived}
+          >
+            <span className="text-slate-400 text-xs">{showArchived ? '▾' : '▸'}</span>
+            <h3 className="text-sm font-bold text-slate-500 uppercase tracking-wide">Ya no se administran</h3>
+            <span className="text-xs text-slate-400">({archivedProperties.length})</span>
+          </button>
+          <p className="text-xs text-slate-400 mb-3 max-w-2xl">
+            Sus reservas, gastos y aseos se conservan y siguen apareciendo en los informes de las fechas en que se
+            operaron. No cuentan para ocupación desde su fecha de archivo ni aparecen al crear registros nuevos.
+          </p>
+          {showArchived && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+              {archivedProperties.map((p, i) => (
+                <PropertyCard
+                  key={p.id}
+                  property={p}
+                  index={i}
+                  isDemo={false}
+                  group={p.group_id ? groupById.get(p.group_id) : undefined}
+                  tags={tagsByPropertyId.get(p.id) ?? []}
+                  utilities={utilitiesByProperty.get(p.id) ?? []}
+                  onEdit={() => setEditing(p)}
+                  onRestore={() => restoreProperty(p)}
+                />
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -263,6 +328,13 @@ export default function PropertiesClient() {
 
       {/* Modals */}
       <AnimatePresence>
+        {archiving && (
+          <ArchivePropertyModal
+            propertyName={archiving.name}
+            onClose={() => setArchiving(null)}
+            onConfirm={(date) => archiveProperty(archiving, date)}
+          />
+        )}
         {showModal && (
           <PropertyModal
             onClose={() => setShowModal(false)}
