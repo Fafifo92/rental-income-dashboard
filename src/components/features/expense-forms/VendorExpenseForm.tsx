@@ -16,8 +16,10 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import type { Expense } from '@/types';
-import type { PropertyRow, BankAccountRow, VendorKind, PropertyGroupRow, PropertyTagRow, PropertyTagAssignmentRow, CreditPoolConsumptionRule, CreditPoolRow } from '@/types/database';
-import { listVendors, type Vendor } from '@/services/vendors';
+import type { PropertyRow, BankAccountRow, VendorKind, VendorPropertyRow, PropertyGroupRow, PropertyTagRow, PropertyTagAssignmentRow, CreditPoolConsumptionRule, CreditPoolRow } from '@/types/database';
+import { listVendors, normalizeVendorName, type Vendor } from '@/services/vendors';
+import { listAllVendorProperties } from '@/services/vendorProperties';
+import { KINDS, kindLabel } from '../vendors/vendorTypes';
 import { listPropertyGroups } from '@/services/propertyGroups';
 import { listPropertyTags, listAllTagAssignments } from '@/services/propertyTags';
 import { listCreditPools, createCreditPool, backfillConsumptionsForPool } from '@/services/creditPools';
@@ -65,6 +67,7 @@ export default function VendorExpenseForm({
 }: Props) {
   const isEditMode = !!initial;
   const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [vendorAccounts, setVendorAccounts] = useState<VendorPropertyRow[]>([]);
   const [vendorId, setVendorId] = useState<string | null>(initial?.vendor_id ?? null);
   const [selectedPropertyIds, setSelectedPropertyIds] = useState<string[]>(
     initial?.property_id ? [initial.property_id]
@@ -101,6 +104,7 @@ export default function VendorExpenseForm({
         setVendors((res.data ?? []).filter(v => v.kind !== 'cleaner' && (v.active || v.id === currentVendorId)));
       }
     });
+    listAllVendorProperties().then(r => { if (r.data) setVendorAccounts(r.data); });
     listPropertyGroups().then(r => { if (r.data) setGroups(r.data); });
     listPropertyTags().then(r => { if (r.data) setTags(r.data); });
     listAllTagAssignments().then(r => { if (r.data) setTagAssigns(r.data); });
@@ -110,6 +114,41 @@ export default function VendorExpenseForm({
     () => vendors.find(v => v.id === vendorId) ?? null,
     [vendors, vendorId],
   );
+
+  // Proveedores agrupados por tipo. Si aún hay repetidos (mismo nombre), se
+  // distinguen por sus apartamentos; lo ideal es unificarlos en /vendors.
+  const vendorOptions = useMemo(() => {
+    const propName = (id: string) => properties.find(p => p.id === id)?.name ?? '';
+    const accountsOf = (id: string) => vendorAccounts.filter(vp => vp.vendor_id === id);
+    const nameCount = new Map<string, number>();
+    for (const v of vendors) {
+      const k = `${v.kind}::${normalizeVendorName(v.name)}`;
+      nameCount.set(k, (nameCount.get(k) ?? 0) + 1);
+    }
+    const order = [...KINDS.map(k => k.value as string), 'other'];
+    const groupsByKind = new Map<string, Array<{ id: string; label: string }>>();
+    for (const v of [...vendors].sort((a, b) => a.name.localeCompare(b.name))) {
+      const accs = accountsOf(v.id);
+      const dup = (nameCount.get(`${v.kind}::${normalizeVendorName(v.name)}`) ?? 0) > 1;
+      const suffix = dup
+        ? ` — ${accs.map(a => propName(a.property_id)).filter(Boolean).join(', ') || 'sin apartamento'}`
+        : accs.length > 1 ? ` (${accs.length} aptos)` : '';
+      const arr = groupsByKind.get(v.kind) ?? [];
+      arr.push({ id: v.id, label: `${v.name}${suffix}` });
+      groupsByKind.set(v.kind, arr);
+    }
+    return [...groupsByKind.entries()]
+      .sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]))
+      .map(([kind, items]) => ({ kind, items }));
+  }, [vendors, vendorAccounts, properties]);
+
+  // Referencia de pago de la cuenta del proveedor en los apartamentos elegidos
+  const selectedRefs = useMemo(() => {
+    if (!selectedVendor) return [];
+    return vendorAccounts
+      .filter(vp => vp.vendor_id === selectedVendor.id && selectedPropertyIds.includes(vp.property_id) && vp.reference_code)
+      .map(vp => ({ property: properties.find(p => p.id === vp.property_id)?.name ?? '', ref: vp.reference_code as string }));
+  }, [selectedVendor, vendorAccounts, selectedPropertyIds, properties]);
 
   // Sugerir monto por defecto del vendor cuando se elige uno fijo (solo en creación).
   useEffect(() => {
@@ -298,10 +337,12 @@ export default function VendorExpenseForm({
           className={`w-full px-3 py-2 text-sm border rounded-lg bg-white focus:ring-2 focus:ring-violet-500 outline-none ${errors.vendor ? 'border-red-400' : 'border-slate-200'}`}
         >
           <option value="">— Selecciona —</option>
-          {vendors.map(v => (
-            <option key={v.id} value={v.id}>
-              {v.name} · {v.kind}
-            </option>
+          {vendorOptions.map(g => (
+            <optgroup key={g.kind} label={kindLabel(g.kind as VendorKind)}>
+              {g.items.map(it => (
+                <option key={it.id} value={it.id}>{it.label}</option>
+              ))}
+            </optgroup>
           ))}
         </select>
         {vendors.length === 0 && (
@@ -314,6 +355,15 @@ export default function VendorExpenseForm({
           <p className="text-[10px] text-slate-500 mt-1">
             Categoría sugerida: <b>{selectedVendor.category ?? KIND_TO_CATEGORY[selectedVendor.kind as Exclude<VendorKind, 'cleaner'>]}</b>
             {selectedVendor.default_amount ? ` · Monto típico: ${selectedVendor.default_amount.toLocaleString('es-CO')}` : ''}
+          </p>
+        )}
+        {selectedRefs.length > 0 && (
+          <p className="text-[10px] text-slate-500 mt-0.5">
+            Referencia de pago: {selectedRefs.map(r => (
+              <span key={`${r.property}-${r.ref}`} className="mr-2">
+                {r.property} · <span className="font-mono text-slate-700">{r.ref}</span>
+              </span>
+            ))}
           </p>
         )}
       </div>

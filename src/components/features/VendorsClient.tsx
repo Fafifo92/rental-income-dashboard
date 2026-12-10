@@ -2,22 +2,23 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
 import { type VendorKind, type PropertyRow, type VendorPropertyRow, type BankAccountRow, type SharedBillRow, type ExpenseCategory, EXPENSE_CATEGORIES } from '@/types/database';
-import { listVendors, createVendor, updateVendor, deleteVendor, type Vendor } from '@/services/vendors';
+import { listVendors, createVendor, updateVendor, deleteVendor, findDuplicateVendorGroups, type Vendor, type DuplicateVendorGroup } from '@/services/vendors';
 import { listVendorProperties, setVendorProperties, listAllVendorProperties } from '@/services/vendorProperties';
 import { listProperties } from '@/services/properties';
 import { listBankAccounts } from '@/services/bankAccounts';
-import { listSharedBills, deleteSharedBill } from '@/services/sharedBills';
+import { listSharedBills, listBillPayments } from '@/services/sharedBills';
 import { currentYearMonth, yearMonthRange } from '@/services/recurringPeriods';
 import { formatCurrency } from '@/lib/utils';
 import SharedBillPayModal from './SharedBillPayModal';
 import { toast } from '@/lib/toast';
 import {
-  KINDS_FORM, kindLabel, kindIcon, defaultCategoryFor, ymLabel,
+  KINDS_FORM, kindLabel, kindIcon, defaultCategoryFor,
   type VendorForm, type PropShare, EMPTY_VENDOR_FORM,
 } from './vendors/vendorTypes';
 import VendorFormModal from './vendors/VendorFormModal';
 import VendorConfirmDeleteModal from './vendors/VendorConfirmDeleteModal';
 import VendorPaymentsMatrix from './vendors/VendorPaymentsMatrix';
+import VendorMergeModal from './vendors/VendorMergeModal';
 import { selectableProperties } from '@/lib/propertyStatus';
 
 export default function VendorsClient(): JSX.Element {
@@ -35,6 +36,8 @@ export default function VendorsClient(): JSX.Element {
   const [err, setErr] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Vendor | null>(null);
   const [paying, setPaying] = useState<{ vendor: Vendor; ym: string; estimated: number } | null>(null);
+  const [paidCountByVendorMonth, setPaidCountByVendorMonth] = useState<Map<string, number>>(new Map());
+  const [merging, setMerging] = useState<DuplicateVendorGroup | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -50,8 +53,19 @@ export default function VendorsClient(): JSX.Element {
     if (vpRes.data) setAllVps(vpRes.data);
     if (bRes.data)  setBanks(bRes.data);
     if (sbRes.data) setBills(sbRes.data);
+    // Apartamentos pagados por factura → estado parcial en la matriz
+    const billsData = sbRes.data ?? [];
+    const payRes = await listBillPayments(billsData.map(b => b.id));
+    const counts = new Map<string, number>();
+    for (const b of billsData) {
+      const pays = payRes.data?.get(b.id) ?? [];
+      counts.set(`${b.vendor_id}::${b.year_month}`, new Set(pays.map(x => x.propertyId)).size);
+    }
+    setPaidCountByVendorMonth(counts);
     setLoading(false);
   }, []);
+
+  const duplicateGroups = useMemo(() => findDuplicateVendorGroups(vendors), [vendors]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -127,15 +141,6 @@ export default function VendorsClient(): JSX.Element {
     for (const b of bills) m.set(`${b.vendor_id}::${b.year_month}`, b);
     return m;
   }, [bills]);
-
-  const handleDeleteBill = async (b: SharedBillRow) => {
-    if (!confirm(`Eliminar la factura de ${ymLabel(b.year_month)}? Se borrarán los gastos derivados.`)) return;
-    const res = await deleteSharedBill(b.id);
-    if (res.error) { toast.error(res.error); return; }
-    toast.success('Factura eliminada');
-    if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('recurring-period-changed'));
-    await load();
-  };
 
   const openNew = () => { setEditing(null); setForm(EMPTY_VENDOR_FORM); setErr(null); setModalOpen(true); };
   const openEdit = async (v: Vendor) => {
@@ -281,6 +286,29 @@ export default function VendorsClient(): JSX.Element {
         ))}
       </div>
 
+      {/* Proveedores repetidos */}
+      {!loading && duplicateGroups.length > 0 && (
+        <div className="mb-6 rounded-xl border border-amber-200 bg-amber-50 p-4">
+          <p className="text-sm font-semibold text-amber-900">Hay proveedores repetidos</p>
+          <p className="text-xs text-amber-800 mt-0.5 mb-3">
+            Un mismo proveedor puede tener varios apartamentos, cada uno con su propia cuenta y referencia de pago.
+            Unifícalos para tener una sola fila por empresa y pagar cada apartamento por separado. No se pierde ningún pago.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {duplicateGroups.map(g => (
+              <button
+                key={g.key}
+                type="button"
+                onClick={() => setMerging(g)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+              >
+                {kindIcon(g.kind)} {g.name} <span className="font-normal">× {g.vendors.length}</span> · Unificar
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Lista */}
       {loading ? (
         <p className="text-slate-500">Cargando…</p>
@@ -339,12 +367,23 @@ export default function VendorsClient(): JSX.Element {
           propsCountByVendor={propsCountByVendor}
           refsByVendor={refsByVendor}
           billByVendorMonth={billByVendorMonth}
-          onDeleteBill={handleDeleteBill}
+          paidCountByVendorMonth={paidCountByVendorMonth}
           onPay={(v, ym, estimated) => setPaying({ vendor: v, ym, estimated })}
         />
       )}
 
       <AnimatePresence>
+        {merging && (
+          <VendorMergeModal
+            initialIds={merging.vendors.map(v => v.id)}
+            candidates={vendors.filter(v => v.kind === merging.kind)}
+            vps={allVps}
+            properties={properties}
+            bills={bills}
+            onClose={() => setMerging(null)}
+            onMerged={() => { setMerging(null); load(); }}
+          />
+        )}
         {paying && (
           <SharedBillPayModal
             vendor={paying.vendor}

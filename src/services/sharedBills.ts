@@ -58,37 +58,9 @@ export const createSharedBill = async (args: {
     .select('kind, name')
     .eq('id', args.vendorId)
     .single();
-  const kindToSub: Record<string, string | null> = {
-    utility:          'utilities',
-    admin:            'administration',
-    business_service: 'administration',
-    tax:              'administration',
-    insurance:        'administration',
-    maintenance:      'maintenance',
-    other:            null,
-    cleaner:          'cleaning',
-  };
-  const subcategoryFromVendor = vendor?.kind ? (kindToSub[vendor.kind] ?? null) : null;
-
-  // Construye una descripción legible: "Pago proveedor · Servicios · Nombre — ene 25 · notas"
-  const _ymParts = args.yearMonth.split('-');
-  const _monthNames = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
-  const _ymLabel = _ymParts.length === 2
-    ? `${_monthNames[Number(_ymParts[1]) - 1]} ${_ymParts[0].slice(2)}`
-    : args.yearMonth;
-  const kindLabel: Record<string, string> = {
-    utility:          'Servicios públicos',
-    admin:            'Administración',
-    business_service: 'Plataforma / SaaS',
-    tax:              'Predial / Impuestos',
-    insurance:        'Seguro',
-    maintenance:      'Mantenimiento',
-    cleaner:          'Aseo',
-    other:            'Otros',
-  };
-  const vendorKindLabel = vendor?.kind ? (kindLabel[vendor.kind] ?? vendor.kind) : null;
-  const descParts = ['Pago proveedor', vendorKindLabel, vendor?.name, _ymLabel].filter(Boolean).join(' · ');
-  const richDescription = args.notes ? `${descParts} · ${args.notes}` : descParts;
+  const meta = vendorExpenseMeta(vendor, args.yearMonth);
+  const subcategoryFromVendor = meta.subcategory;
+  const richDescription = args.notes ? `${meta.description} · ${args.notes}` : meta.description;
 
   const shares = args.perPropertyAmounts && args.perPropertyAmounts.size > 0
     ? args.perPropertyAmounts
@@ -121,6 +93,155 @@ export const createSharedBill = async (args: {
   }
 
   return { data: bill as SharedBillRow, error: null };
+};
+
+const KIND_TO_SUBCATEGORY: Record<string, string | null> = {
+  utility:          'utilities',
+  admin:            'administration',
+  business_service: 'administration',
+  tax:              'administration',
+  insurance:        'administration',
+  maintenance:      'maintenance',
+  other:            null,
+  cleaner:          'cleaning',
+};
+
+const KIND_LABEL: Record<string, string> = {
+  utility:          'Servicios públicos',
+  admin:            'Administración',
+  business_service: 'Plataforma / SaaS',
+  tax:              'Predial / Impuestos',
+  insurance:        'Seguro',
+  maintenance:      'Mantenimiento',
+  cleaner:          'Aseo',
+  other:            'Otros',
+};
+
+/** Subcategoría y descripción de los gastos que genera el pago a un proveedor. */
+export const vendorExpenseMeta = (
+  vendor: { kind?: string | null; name?: string | null } | null | undefined,
+  yearMonth: string,
+): { subcategory: string | null; description: string } => {
+  const [y, m] = yearMonth.split('-');
+  const months = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+  const ymLabel = y && m ? `${months[Number(m) - 1]} ${y.slice(2)}` : yearMonth;
+  const kind = vendor?.kind ?? null;
+  return {
+    subcategory: kind ? (KIND_TO_SUBCATEGORY[kind] ?? null) : null,
+    // "Pago proveedor · Servicios públicos · Cens · ene 26"
+    description: ['Pago proveedor', kind ? (KIND_LABEL[kind] ?? kind) : null, vendor?.name, ymLabel].filter(Boolean).join(' · '),
+  };
+};
+
+const missingRpc = (msg: string | undefined, fn: string): boolean =>
+  !!msg && (msg.includes(fn) || /could not find the function/i.test(msg));
+
+/**
+ * Paga una o varias cuentas (apartamentos) de un proveedor en un mes. Si la
+ * factura del mes ya existe, las agrega (pagos en días distintos); si no, la
+ * crea. Un gasto por apartamento. Requiere migration_061; sin ella sólo se
+ * puede pagar el mes completo de una vez (flujo anterior).
+ */
+export const payVendorAccounts = async (args: {
+  vendorId: string;
+  yearMonth: string;
+  paidDate: string;
+  bankAccountId: string | null;
+  category: string;
+  notes: string | null;
+  lines: Array<{ propertyId: string; amount: number }>;
+}): Promise<ServiceResult<{ billId: string; paid: number }>> => {
+  if (demoBlockWrite('pagar proveedor')) return demoWriteBlockedResult<{ billId: string; paid: number }>();
+  if (args.lines.length === 0) return { data: null, error: 'Elige al menos un apartamento a pagar.' };
+  const { data: vendor } = await supabase.from('vendors').select('kind, name').eq('id', args.vendorId).single();
+  const meta = vendorExpenseMeta(vendor, args.yearMonth);
+  const call = supabase.rpc as unknown as (
+    fn: string, params: Record<string, unknown>,
+  ) => Promise<{ data: { bill_id: string; paid: number } | null; error: { message: string } | null }>;
+  const { data, error } = await call('rpc_pay_vendor_accounts', {
+    p_vendor_id: args.vendorId,
+    p_year_month: args.yearMonth,
+    p_paid_date: args.paidDate,
+    p_bank_account_id: args.bankAccountId,
+    p_category: args.category,
+    p_subcategory: meta.subcategory,
+    p_description: meta.description,
+    p_notes: args.notes,
+    p_lines: args.lines.map(l => ({ property_id: l.propertyId, amount: l.amount })),
+  });
+  if (error) {
+    if (missingRpc(error.message, 'rpc_pay_vendor_accounts')) {
+      // BD sin migration_061: flujo anterior (factura completa de una vez).
+      const legacy = await createSharedBill({
+        vendorId: args.vendorId,
+        yearMonth: args.yearMonth,
+        totalAmount: args.lines.reduce((s, l) => s + l.amount, 0),
+        paidDate: args.paidDate,
+        bankAccountId: args.bankAccountId,
+        category: args.category,
+        notes: args.notes,
+        perPropertyAmounts: new Map(args.lines.map(l => [l.propertyId, l.amount])),
+      });
+      if (legacy.error || !legacy.data) {
+        return { data: null, error: `${legacy.error ?? 'Error'} — para pagar apartamento por apartamento aplica supabase/migration_061_vendor_accounts.sql.` };
+      }
+      return { data: { billId: legacy.data.id, paid: args.lines.length }, error: null };
+    }
+    return { data: null, error: error.message };
+  }
+  return { data: { billId: data?.bill_id ?? '', paid: data?.paid ?? 0 }, error: null };
+};
+
+/** Anula el pago de UNA cuenta (su gasto) y recalcula la factura del mes. */
+export const unpayVendorAccount = async (expenseId: string): Promise<ServiceResult<true>> => {
+  if (demoBlockWrite('anular pago')) return demoWriteBlockedResult<true>();
+  const call = supabase.rpc as unknown as (
+    fn: string, params: Record<string, unknown>,
+  ) => Promise<{ data: unknown; error: { message: string } | null }>;
+  const { error } = await call('rpc_unpay_vendor_account', { p_expense_id: expenseId });
+  if (error) {
+    return {
+      data: null,
+      error: missingRpc(error.message, 'rpc_unpay_vendor_account')
+        ? 'Para anular el pago de un solo apartamento aplica supabase/migration_061_vendor_accounts.sql (o anula la factura completa).'
+        : error.message,
+    };
+  }
+  return { data: true, error: null };
+};
+
+export interface BillPayment {
+  expenseId: string;
+  billId: string;
+  propertyId: string | null;
+  amount: number;
+  date: string;
+  bankAccountId: string | null;
+}
+
+/** Pagos (gastos) de cada factura: qué apartamentos ya se pagaron. */
+export const listBillPayments = async (
+  billIds: string[],
+): Promise<ServiceResult<Map<string, BillPayment[]>>> => {
+  const out = new Map<string, BillPayment[]>();
+  if (isDemoMode() || billIds.length === 0) return { data: out, error: null };
+  for (let i = 0; i < billIds.length; i += 150) {
+    const { data, error } = await supabase
+      .from('expenses')
+      .select('id, shared_bill_id, property_id, amount, date, bank_account_id')
+      .in('shared_bill_id', billIds.slice(i, i + 150));
+    if (error) return { data: null, error: error.message };
+    for (const e of data ?? []) {
+      if (!e.shared_bill_id) continue;
+      const arr = out.get(e.shared_bill_id) ?? [];
+      arr.push({
+        expenseId: e.id, billId: e.shared_bill_id, propertyId: e.property_id,
+        amount: Number(e.amount), date: e.date, bankAccountId: e.bank_account_id,
+      });
+      out.set(e.shared_bill_id, arr);
+    }
+  }
+  return { data: out, error: null };
 };
 
 export const listSharedBills = async (
@@ -170,11 +291,14 @@ export const listSharedBillExpenses = async (
 export type PendingSharedBill = {
   vendor: VendorRow;
   yearMonth: string;
+  /** Apartamentos que FALTAN por pagar ese mes. */
   propertiesCount: number;
   propertyIds: string[];
   propertyNames: string[];
   estimatedAmount: number;
   isCurrentMonth: boolean;
+  /** Apartamentos ya pagados ese mes (pago parcial). */
+  paidCount?: number;
 };
 
 export const listPendingSharedBills = async (
@@ -187,7 +311,7 @@ export const listPendingSharedBills = async (
   const [vRes, vpRes, billsRes, propRes] = await Promise.all([
     supabase.from('vendors').select('*').eq('owner_id', user.id).eq('active', true),
     supabase.from('vendor_properties').select('*'),
-    supabase.from('shared_bills').select('vendor_id, year_month'),
+    supabase.from('shared_bills').select('id, vendor_id, year_month'),
     supabase.from('properties').select('id, name').eq('owner_id', user.id),
   ]);
   if (vRes.error)     return { data: null, error: vRes.error.message };
@@ -196,9 +320,14 @@ export const listPendingSharedBills = async (
 
   const vendors = (vRes.data  ?? []) as VendorRow[];
   const vps     = (vpRes.data ?? []) as VendorPropertyRow[];
-  const paidSet = new Set<string>(
-    (billsRes.data ?? []).map((b: { vendor_id: string; year_month: string }) => `${b.vendor_id}::${b.year_month}`),
-  );
+  const bills = (billsRes.data ?? []) as Array<{ id: string; vendor_id: string; year_month: string }>;
+  const billByKey = new Map(bills.map(b => [`${b.vendor_id}::${b.year_month}`, b.id]));
+  // Apartamentos ya pagados en cada factura (para meses pagados a medias)
+  const paymentsRes = await listBillPayments(bills.map(b => b.id));
+  const paidPropsByBill = new Map<string, Set<string>>();
+  for (const [billId, pays] of paymentsRes.data ?? new Map<string, BillPayment[]>()) {
+    paidPropsByBill.set(billId, new Set(pays.map(x => x.propertyId).filter((x): x is string => !!x)));
+  }
   const propNameMap = new Map<string, string>(
     ((propRes.data ?? []) as { id: string; name: string }[]).map(p => [p.id, p.name]),
   );
@@ -226,18 +355,28 @@ export const listPendingSharedBills = async (
     if (estimated <= 0) continue;
 
     for (const ym of months) {
-      if (paidSet.has(`${v.id}::${ym}`)) continue;
       // No generar periodos previos a start_year_month si el vendor lo define.
       const start = (v as VendorRow & { start_year_month?: string | null }).start_year_month;
       if (start && ym < start) continue;
+      const billId = billByKey.get(`${v.id}::${ym}`);
+      let pending = props;
+      if (billId) {
+        const paid = paidPropsByBill.get(billId);
+        // Factura sin detalle por apartamento (flujo anterior) = mes completo pagado
+        if (!paid || paid.size === 0) continue;
+        pending = props.filter(vp => !paid.has(vp.property_id));
+        if (pending.length === 0) continue;
+      }
+      const perAccount = (vp: VendorPropertyRow) => Number(vp.fixed_amount ?? 0) || estimated / props.length;
       out.push({
         vendor: v,
         yearMonth: ym,
-        propertiesCount: props.length,
-        propertyIds: props.map(vp => vp.property_id),
-        propertyNames: props.map(vp => propNameMap.get(vp.property_id) ?? vp.property_id),
-        estimatedAmount: estimated,
+        propertiesCount: pending.length,
+        propertyIds: pending.map(vp => vp.property_id),
+        propertyNames: pending.map(vp => propNameMap.get(vp.property_id) ?? vp.property_id),
+        estimatedAmount: billId ? Math.round(pending.reduce((s, vp) => s + perAccount(vp), 0)) : estimated,
         isCurrentMonth: ym === nowYm,
+        paidCount: props.length - pending.length,
       });
     }
   }

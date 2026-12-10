@@ -116,3 +116,20 @@ export const computeShares = (
 };
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+/** Guarda la referencia de pago de varias cuentas (apartamentos) de un proveedor. */
+export const updateVendorAccountReferences = async (
+  vendorId: string,
+  refs: Record<string, string | null>,
+): Promise<ServiceResult<true>> => {
+  if (demoBlockWrite('actualizar referencias')) return demoWriteBlockedResult<true>();
+  for (const [propertyId, ref] of Object.entries(refs)) {
+    const { error } = await supabase
+      .from('vendor_properties')
+      .update({ reference_code: ref?.trim() || null })
+      .eq('vendor_id', vendorId)
+      .eq('property_id', propertyId);
+    if (error) return { data: null, error: error.message };
+  }
+  return { data: true, error: null };
+};
