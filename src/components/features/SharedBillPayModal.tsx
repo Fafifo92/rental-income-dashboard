@@ -149,11 +149,17 @@ export default function SharedBillPayModal({
       lines = chosen.map(vp => ({ propertyId: vp.property_id, amount: perProp[vp.property_id] as number }));
     }
     setSaving(true);
-    const res = await payVendorAccounts({
-      vendorId: vendor.id, yearMonth, paidDate: date, bankAccountId: bankId,
-      category, notes: notes.trim() || null, lines,
-    });
-    setSaving(false);
+    let res: Awaited<ReturnType<typeof payVendorAccounts>>;
+    try {
+      res = await payVendorAccounts({
+        vendorId: vendor.id, yearMonth, paidDate: date, bankAccountId: bankId,
+        category, notes: notes.trim() || null, lines,
+      });
+    } catch (e) {
+      res = { data: null, error: e instanceof Error ? e.message : String(e) };
+    } finally {
+      setSaving(false);
+    }
     if (res.error) { setErr(res.error); return; }
     toast.success(`${res.data?.paid ?? lines.length} apartamento(s) pagado(s) · ${vendor.name} ${ymLabel(yearMonth)}`);
     window.dispatchEvent(new CustomEvent('recurring-period-changed'));
@@ -163,8 +169,14 @@ export default function SharedBillPayModal({
   const handleUnpay = async (p: BillPayment) => {
     if (!confirm(`¿Anular el pago de «${propName(p.propertyId)}» (${formatCurrency(p.amount)})? Se borra su gasto.`)) return;
     setWorking(p.expenseId);
-    const res = await unpayVendorAccount(p.expenseId);
-    setWorking(null);
+    let res: Awaited<ReturnType<typeof unpayVendorAccount>>;
+    try {
+      res = await unpayVendorAccount(p.expenseId);
+    } catch (e) {
+      res = { data: null, error: e instanceof Error ? e.message : String(e) };
+    } finally {
+      setWorking(null);
+    }
     if (res.error) { toast.error(res.error); return; }
     window.dispatchEvent(new CustomEvent('recurring-period-changed'));
     await load();

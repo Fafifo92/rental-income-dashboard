@@ -136,10 +136,13 @@ export const mergeVendors = async (
   dropIds: string[],
 ): Promise<ServiceResult<{ accounts: number; bills: number; expenses: number }>> => {
   if (demoBlockWrite('unificar proveedores')) return demoWriteBlockedResult<{ accounts: number; bills: number; expenses: number }>();
-  const call = supabase.rpc as unknown as (
+  // Llamada en línea (no `const call = supabase.rpc`): rpc usa `this` y
+  // separado del cliente lanza «Cannot read properties of undefined».
+  const { data, error } = await (supabase.rpc as unknown as (
     fn: string, params: Record<string, unknown>,
-  ) => Promise<{ data: { accounts: number; bills: number; expenses: number } | null; error: { message: string } | null }>;
-  const { data, error } = await call('rpc_merge_vendors', { p_keep: keepId, p_drop: dropIds });
+  ) => Promise<{ data: { accounts: number; bills: number; expenses: number } | null; error: { message: string } | null }>)(
+    'rpc_merge_vendors', { p_keep: keepId, p_drop: dropIds },
+  );
   if (error) {
     const hint = /rpc_merge_vendors|could not find the function/i.test(error.message)
       ? ' — aplica supabase/migration_061_vendor_accounts.sql'

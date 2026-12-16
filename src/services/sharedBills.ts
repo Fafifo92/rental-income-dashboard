@@ -155,10 +155,10 @@ export const payVendorAccounts = async (args: {
   if (args.lines.length === 0) return { data: null, error: 'Elige al menos un apartamento a pagar.' };
   const { data: vendor } = await supabase.from('vendors').select('kind, name').eq('id', args.vendorId).single();
   const meta = vendorExpenseMeta(vendor, args.yearMonth);
-  const call = supabase.rpc as unknown as (
+  // Llamada en línea: supabase.rpc necesita su `this` (ver mergeVendors).
+  const { data, error } = await (supabase.rpc as unknown as (
     fn: string, params: Record<string, unknown>,
-  ) => Promise<{ data: { bill_id: string; paid: number } | null; error: { message: string } | null }>;
-  const { data, error } = await call('rpc_pay_vendor_accounts', {
+  ) => Promise<{ data: { bill_id: string; paid: number } | null; error: { message: string } | null }>)('rpc_pay_vendor_accounts', {
     p_vendor_id: args.vendorId,
     p_year_month: args.yearMonth,
     p_paid_date: args.paidDate,
@@ -195,10 +195,9 @@ export const payVendorAccounts = async (args: {
 /** Anula el pago de UNA cuenta (su gasto) y recalcula la factura del mes. */
 export const unpayVendorAccount = async (expenseId: string): Promise<ServiceResult<true>> => {
   if (demoBlockWrite('anular pago')) return demoWriteBlockedResult<true>();
-  const call = supabase.rpc as unknown as (
+  const { error } = await (supabase.rpc as unknown as (
     fn: string, params: Record<string, unknown>,
-  ) => Promise<{ data: unknown; error: { message: string } | null }>;
-  const { error } = await call('rpc_unpay_vendor_account', { p_expense_id: expenseId });
+  ) => Promise<{ data: unknown; error: { message: string } | null }>)('rpc_unpay_vendor_account', { p_expense_id: expenseId });
   if (error) {
     return {
       data: null,

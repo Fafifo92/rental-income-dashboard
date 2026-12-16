@@ -76,16 +76,21 @@ export default function VendorMergeModal({
     const drop = chosen.filter(v => v.id !== keep.id).map(v => v.id);
     if (!confirm(`Unificar ${chosen.length} registros en «${keep.name}»? Los otros ${drop.length} se eliminan; sus apartamentos, facturas y gastos pasan a «${keep.name}».`)) return;
     setSaving(true);
-    const res = await mergeVendors(keep.id, drop);
-    if (res.error) { setSaving(false); toast.error(res.error); return; }
-    const refRes = await updateVendorAccountReferences(
-      keep.id,
-      Object.fromEntries(accounts.map(a => [a.propertyId, refs[a.propertyId] ?? null])),
-    );
-    setSaving(false);
-    if (refRes.error) toast.error(`Unificado, pero no se guardaron las referencias: ${refRes.error}`);
-    else toast.success(`«${keep.name}» ahora tiene ${accounts.length} cuenta(s).`);
-    onMerged();
+    try {
+      const res = await mergeVendors(keep.id, drop);
+      if (res.error) { toast.error(res.error); return; }
+      const refRes = await updateVendorAccountReferences(
+        keep.id,
+        Object.fromEntries(accounts.map(a => [a.propertyId, refs[a.propertyId] ?? null])),
+      );
+      if (refRes.error) toast.error(`Unificado, pero no se guardaron las referencias: ${refRes.error}`);
+      else toast.success(`«${keep.name}» ahora tiene ${accounts.length} cuenta(s).`);
+      onMerged();
+    } catch (e) {
+      toast.error(`No se pudo unificar: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
